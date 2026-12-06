@@ -27,6 +27,7 @@ from backend.separation import (
     build_demucs_cache_id,
 )
 from backend.audio_engine import ANALYSIS_PROFILE_VERSION, MAX_BODY_BYTES, analyze_audio_optimized
+from backend.spatial_render import SPATIAL_RENDER_VERSION
 from backend.audio_io import AudioChannelLayoutError, measure_master_output
 
 
@@ -609,6 +610,8 @@ def cached_spatial_render_exists(payload: dict[str, Any]) -> bool:
     render = payload.get("spatialRender")
     if not isinstance(render, dict) or render.get("status") != "completed":
         return True
+    if render.get("version") != SPATIAL_RENDER_VERSION:
+        return False
     try:
         output_root = OUTPUT_DIR.resolve()
         candidate = (OUTPUT_DIR / str(render.get("path", ""))).resolve()

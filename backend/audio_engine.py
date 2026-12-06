@@ -31,7 +31,12 @@ from backend.features import (
 )
 from backend.audio_io import db, estimate_true_peak_8x, integrated_loudness_bs1770, load_audio
 from backend.separation import AnalysisCancelledError, detect_demucs_device, inspect_demucs, raise_if_cancelled
-from backend.spatial_render import SPATIAL_RENDER_VERSION, offline_render_enabled, render_spatial_scene_for_analysis
+from backend.spatial_render import (
+    SPATIAL_RENDER_VERSION,
+    offline_render_enabled,
+    prepare_render_resources,
+    render_spatial_scene_for_analysis,
+)
 
 LOGGER = logging.getLogger("spatial_audio.analysis")
 MAX_BODY_BYTES = 420 * 1024 * 1024
@@ -227,6 +232,7 @@ def analyze_audio_optimized(
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """CUDA 분리와 CPU 특성 분석을 겹쳐 전체 대기 시간을 줄인 뒤 오프라인 공간 장면을 렌더링한다."""
+    start_render_warm_up(input_path)
     result = _analyze_audio_parallel(
         input_path,
         job_id=job_id,
@@ -245,6 +251,26 @@ def analyze_audio_optimized(
         cancel_event=cancel_event,
     )
     return result
+
+
+def start_render_warm_up(input_path: Path) -> None:
+    """Build the render kernels and CUDA context while features and Demucs run."""
+    if not offline_render_enabled():
+        return
+    try:
+        import soundfile as sf
+
+        sample_rate = int(sf.info(str(input_path)).samplerate)
+    except Exception:  # noqa: BLE001 - formats soundfile cannot read are warmed at render time
+        return
+
+    def warm() -> None:
+        try:
+            prepare_render_resources(sample_rate)
+        except Exception:  # noqa: BLE001 - warm-up is only an optimisation
+            LOGGER.debug("Spatial render warm-up skipped", exc_info=True)
+
+    threading.Thread(target=warm, name="spatial-render-warm-up", daemon=True).start()
 
 
 def attach_spatial_render(

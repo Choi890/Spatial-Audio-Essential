@@ -151,5 +151,46 @@ class SpatialRenderSceneTest(unittest.TestCase):
             self.assertEqual(second["path"], first["path"])
 
 
+@unittest.skipUnless(sr.spatial_render_gpu.cuda_device() is not None, "CUDA not available")
+class SpatialRenderGpuTest(unittest.TestCase):
+    def test_gpu_render_matches_cpu_reference(self) -> None:
+        import os
+
+        length = int(3.0 * RATE)
+        vocal = noise(3.0, 41)
+        wide = np.stack([noise(3.0, 42), noise(3.0, 43)]) * 0.4
+        mix = np.stack([vocal, vocal * 0.7]) + wide
+        previous = os.environ.get("SPATIAL_RENDER_DEVICE")
+        try:
+            os.environ["SPATIAL_RENDER_DEVICE"] = "cpu"
+            cpu, cpu_report = sr.render_conductor_scene(mix.T, RATE)
+            os.environ["SPATIAL_RENDER_DEVICE"] = "auto"
+            gpu, gpu_report = sr.render_conductor_scene(mix.T, RATE)
+        finally:
+            if previous is None:
+                os.environ.pop("SPATIAL_RENDER_DEVICE", None)
+            else:
+                os.environ["SPATIAL_RENDER_DEVICE"] = previous
+        self.assertEqual((cpu_report["device"], gpu_report["device"]), ("cpu", "cuda"))
+        self.assertEqual(gpu.shape, (2, length))
+        error = 20 * math.log10(np.sqrt(np.mean((gpu - cpu) ** 2)) / np.sqrt(np.mean(cpu**2)))
+        # Float32 GPU vs CPU arithmetic can flip a borderline onset decision; the
+        # residual stays far below audibility.
+        self.assertLess(error, -50.0)
+
+    def test_gpu_third_octave_levels_match_welch(self) -> None:
+        device = sr.spatial_render_gpu.cuda_device()
+        signal = np.stack([noise(4.0, 51), noise(4.0, 52)])
+        _, cpu = sr.third_octave_levels(signal, RATE)
+        _, gpu = sr.spatial_render_gpu.third_octave_levels(signal, RATE, device)
+        self.assertLess(float(np.max(np.abs(cpu - gpu))), 1e-3)
+
+    def test_gpu_true_peak_matches_meter(self) -> None:
+        device = sr.spatial_render_gpu.cuda_device()
+        signal = np.stack([noise(2.0, 61), noise(2.0, 62)]) * 3
+        self.assertAlmostEqual(
+            sr.spatial_render_gpu.true_peak_8x(signal, device), estimate_true_peak_8x(signal.T), places=4)
+
+
 if __name__ == "__main__":
     unittest.main()

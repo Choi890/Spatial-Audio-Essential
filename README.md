@@ -70,6 +70,7 @@ WAV 내보내기는 서버 렌더가 있으면 그것을 24-bit WAV로 저장합
 | `SPATIAL_DEMUCS_GPU_BATCH_SIZE` | `4` | CUDA 배치 크기, 1–8 |
 | `SPATIAL_ANALYSIS_CONCURRENCY` | `1` | 서버 분석 동시성, 1–2 |
 | `SPATIAL_OFFLINE_RENDER` | `1` | `0`이면 서버 지휘석 렌더를 끄고 브라우저 실시간 렌더러만 사용. Playwright 서버는 실시간 경로 검사를 위해 `0` |
+| `SPATIAL_RENDER_DEVICE` | `auto` | 지휘석 렌더 장치. `auto`는 CUDA가 있으면 GPU(4분 곡 약 7.5 s), 없으면 CPU(약 46 s). `cpu`로 강제 가능 |
 | `SPATIAL_WORKSPACE_DIR` | `data` | 업로드·출력·캐시 위치. Playwright 서버는 `output/playwright/workspace`를 사용해 실제 캐시를 건드리지 않음 |
 
 예: PowerShell에서 `$env:SPATIAL_DEMUCS_GPU_BATCH_SIZE = "2"`로 설정한 뒤 실행합니다. 분리 설정을 바꾸면 해당 설정의 캐시를 새로 생성합니다.
@@ -101,6 +102,7 @@ Python은 분석·캐시·취소·채널·자산 경계를, Node는 DSP 분석�
 | `backend/audio_engine.py`, `features.py` | 분석 조율·악기 활성도 추정, 공유 프레임 기반 특징 계산 |
 | `backend/separation.py`, `demucs_worker.py` | 모델 실행·분리 품질·Stem 캐시, CUDA worker |
 | `backend/spatial_render.py` | 오프라인 지휘석 바이노럴 렌더(PAE·HRTF·초기 반사·후기장·스펙트럼/음량 정합) |
+| `backend/spatial_render_gpu.py` | 지휘석 렌더의 CUDA 경로(음원 배치 STFT·블록 스캔 평활·GPU 컨볼루션/측정) |
 | `backend/audio_io.py` | 오디오 디코딩·채널 검증·라우드니스와 피크 측정 |
 | `static/app.js` | 분석·자산·렌더 캐시·내보내기 조율 |
 | `static/js/transport.js`, `task-scope.js` | 재생 명령·그래프 수명, 분석 취소와 최신 결과 적용 |

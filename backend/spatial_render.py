@@ -31,7 +31,9 @@ sources from a two-channel recording:
 from __future__ import annotations
 
 import hashlib
+import zlib
 import json
+import logging
 import math
 import os
 import struct
@@ -49,9 +51,10 @@ from scipy.ndimage import convolve1d
 from scipy.signal import lfilter, oaconvolve, resample_poly, welch
 
 from backend.audio_io import estimate_true_peak_8x, integrated_loudness_bs1770, load_audio
-from backend.separation import prune_demucs_cache, raise_if_cancelled
+from backend.separation import AnalysisCancelledError, prune_demucs_cache, raise_if_cancelled
 
-SPATIAL_RENDER_VERSION = "conductor-pae-v1"
+LOGGER = logging.getLogger("spatial_audio.render")
+SPATIAL_RENDER_VERSION = "conductor-pae-v2-drier"
 HRTF_PATH = Path(__file__).resolve().parents[1] / "data" / "hrtf" / "sadie-kemar.hrir"
 
 WINDOW = 2048
@@ -85,13 +88,17 @@ RENDER_WORKERS = max(1, min(4, (os.cpu_count() or 2) // 2))
 ROOM_BOUNDS = ((-24.0, 14.0), (-12.5, 12.5), (-1.75, 13.0))
 # Amplitude reflection factors (low wall, high wall) per axis.
 ROOM_REFLECTION = ((0.55, 0.88), (0.84, 0.84), (0.42, 0.82))
-EARLY_REFLECTION_GAIN = 0.72
+# Listening feedback (2026-12-06): v1 sounded washed out; the room was lowered
+# by about 3 dB (early) and 6 dB (late) with a shorter decay.
+EARLY_REFLECTION_GAIN = 0.5
 LATE_REFERENCE_DISTANCE = 6.0
-LATE_REFERENCE_GAIN = 0.26
-LATE_DURATION_S = 2.6
+LATE_REFERENCE_GAIN = 0.13
+LATE_DURATION_S = 2.0
 LATE_ONSET_S = (0.028, 0.11)
 LATE_BANDS_HZ = (31.5, 63.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0)
-LATE_T60_S = (1.25, 1.45, 1.6, 1.7, 1.7, 1.6, 1.42, 1.18, 0.85, 0.55)
+LATE_T60_S = (0.95, 1.1, 1.2, 1.28, 1.28, 1.2, 1.06, 0.88, 0.64, 0.42)
+# Short enough not to smear attacks that land in the ambient part.
+AMBIENT_DECORRELATION_S = 0.0015
 ZONE_CENTERS_DEG = (-48.0, 0.0, 48.0)
 
 
@@ -227,6 +234,22 @@ def get_hrtf_model() -> HrtfModel:
 # ---------------------------------------------------------------------------
 
 
+_RESOURCE_LOCK = threading.Lock()
+_RESOURCES: dict[tuple, Any] = {}
+
+
+def cached_resource(key: tuple, factory: Callable[[], Any]) -> Any:
+    """Build deterministic render kernels once per process (they depend only on the key)."""
+    with _RESOURCE_LOCK:
+        if key in _RESOURCES:
+            return _RESOURCES[key]
+    value = factory()
+    with _RESOURCE_LOCK:
+        if len(_RESOURCES) > 256:
+            _RESOURCES.clear()
+        return _RESOURCES.setdefault(key, value)
+
+
 def band_mean(values: np.ndarray, freqs: np.ndarray, low: float = 500.0, high: float = 4000.0) -> np.ndarray:
     mask = (freqs >= low) & (freqs <= high)
     return np.mean(values[..., mask], axis=-1)
@@ -280,7 +303,7 @@ def build_ambient_filters(model: HrtfModel, sample_rate: int) -> np.ndarray:
         rng = np.random.default_rng(9101 + channel)
         for azimuth, elevation in AMBIENT_DIRECTIONS:
             response = model.ear_spectrum(sign * azimuth, elevation, NFFT, sample_rate)
-            decorrelator = decorrelation_spectrum(rng, sample_rate, NFFT, 0.0035)
+            decorrelator = decorrelation_spectrum(rng, sample_rate, NFFT, AMBIENT_DECORRELATION_S)
             filters[channel] += response * decorrelator[None, :]
         power = band_mean(np.sum(np.abs(filters[channel]) ** 2, axis=0), freqs)
         filters[channel] *= math.sqrt(1.0 / max(float(power), 1e-9))
@@ -416,6 +439,28 @@ def _low_frequency_primary_weight(freqs: np.ndarray) -> np.ndarray:
     return np.clip((high - freqs) / (high - low), 0.0, 1.0).astype(np.float32)
 
 
+def onset_coefficients(
+    total_power: np.ndarray,
+    state: dict[str, np.ndarray],
+    alpha: float,
+    onset_alpha: float,
+) -> np.ndarray:
+    """Per-frame, per-bin smoothing coefficients: fast on onsets, slow otherwise.
+
+    An onset is a frame whose power, pooled over neighbouring bins, exceeds three
+    times (about 4.8 dB) the pooled slow running average up to the previous
+    frame. Pooling keeps random single-bin noise jumps from counting; a real
+    attack is broadband. The decision depends only on the input, so the GPU path
+    can evaluate it in parallel and both paths agree.
+    """
+    reference, state["ref"] = lfilter([1 - alpha], [1, -alpha], total_power, axis=0, zi=state["ref"])
+    previous = np.concatenate([state.get("ref_last", np.zeros_like(state["ref"])), reference[:-1]], axis=0)
+    state["ref_last"] = reference[-1:].astype(np.float32)
+    pooled = convolve1d(total_power, ONSET_POOL_KERNEL, axis=1, mode="nearest")
+    pooled_reference = convolve1d(previous.astype(np.float32), ONSET_POOL_KERNEL, axis=1, mode="nearest")
+    return np.where(pooled > 3.0 * pooled_reference, np.float32(onset_alpha), np.float32(alpha)).astype(np.float32)
+
+
 def smooth_covariance_with_onsets(
     power_left: np.ndarray,
     power_right: np.ndarray,
@@ -424,22 +469,16 @@ def smooth_covariance_with_onsets(
     alpha: float,
     onset_alpha: float,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """One-pole covariance smoothing with a fast attack on per-bin onsets."""
+    """One-pole covariance smoothing whose coefficient drops on onsets."""
+    coefficients = onset_coefficients(power_left + power_right, state, alpha, onset_alpha)
     s_ll = state["ll"][0]
     s_rr = state["rr"][0]
     s_lr = state["lr"][0]
     r_ll = np.empty_like(power_left)
     r_rr = np.empty_like(power_right)
     r_lr = np.empty_like(cross)
-    slow = np.float32(alpha)
-    fast = np.float32(onset_alpha)
-    # Detect onsets on power pooled over neighbouring bins: a real attack is
-    # broadband, while a single noise bin often jumps 3 dB at random.
-    pooled = convolve1d(power_left + power_right, ONSET_POOL_KERNEL, axis=1, mode="nearest")
     for index in range(power_left.shape[0]):
-        current = pooled[index]
-        running = s_ll + s_rr
-        coefficient = np.where(current > 3.0 * convolve1d(running, ONSET_POOL_KERNEL, mode="nearest"), fast, slow)
+        coefficient = coefficients[index]
         keep = 1 - coefficient
         s_ll = coefficient * s_ll + keep * power_left[index]
         s_rr = coefficient * s_rr + keep * power_right[index]
@@ -499,7 +538,7 @@ def render_source_stft(
     b, a = [1 - alpha], [1, -alpha]
     smoothing_kernel = np.array([1, 2, 3, 4, 3, 2, 1], dtype=np.float32) / 16.0
     state = {key: np.zeros((1, freqs.size), dtype=np.complex64 if key == "lr" else np.float32)
-             for key in ("ll", "rr", "lr")}
+             for key in ("ll", "rr", "lr", "ref")}
     b = np.asarray(b, dtype=np.float32)
     a = np.asarray(a, dtype=np.float32)
     channels = 2 + zones
@@ -612,6 +651,12 @@ def spectral_match_filter(reference: np.ndarray, rendered: np.ndarray, sample_ra
     """Linear-phase FIR matching the rendered long-term 1/3-octave spectrum to the reference."""
     centres, reference_db = third_octave_levels(reference, sample_rate)
     _, rendered_db = third_octave_levels(rendered, sample_rate)
+    impulse, correction = spectral_match_from_levels(centres, reference_db, rendered_db, sample_rate, taps)
+    return impulse, centres, correction
+
+
+def spectral_match_from_levels(centres: np.ndarray, reference_db: np.ndarray, rendered_db: np.ndarray,
+                               sample_rate: int, taps: int = 8191) -> tuple[np.ndarray, np.ndarray]:
     correction = np.clip(reference_db - rendered_db, -SPECTRAL_MATCH_LIMIT_DB, SPECTRAL_MATCH_LIMIT_DB)
     # Bands far below the programme's level carry noise, not tone: leave them alone.
     audible = reference_db > (np.max(reference_db) - 70.0)
@@ -621,7 +666,7 @@ def spectral_match_filter(reference: np.ndarray, rendered: np.ndarray, sample_ra
     curve_db = np.interp(np.log2(np.maximum(freqs, 1.0)), np.log2(centres), correction)
     impulse = np.fft.irfft(10 ** (curve_db / 20), n=n_fft)
     impulse = np.roll(impulse, taps // 2)[:taps] * np.hanning(taps)
-    return impulse.astype(np.float32), centres, correction
+    return impulse.astype(np.float32), correction
 
 
 def apply_linear_phase(signal: np.ndarray, impulse: np.ndarray) -> np.ndarray:
@@ -710,25 +755,72 @@ def load_scene_sources(mix: np.ndarray, sample_rate: int, stem_paths: list[Path]
     return scaled + [("residual", residual.astype(np.float32))]
 
 
-def render_conductor_scene(
-    mix_input: np.ndarray,
-    sample_rate: int,
-    stem_paths: list[Path] | None = None,
-    *,
-    cancel: Callable[[], None] | None = None,
-    progress: ProgressCallback | None = None,
-) -> tuple[np.ndarray, dict[str, Any]]:
-    """Render the binaural conductor-podium scene. Returns ((2, n) float32, report)."""
-    started = time.perf_counter()
-    mix = _to_stereo(mix_input)
-    length = mix.shape[1]
+def select_render_device():
+    """CUDA when available unless SPATIAL_RENDER_DEVICE=cpu."""
+    if os.environ.get("SPATIAL_RENDER_DEVICE", "auto").strip().lower() == "cpu":
+        return None
+    return spatial_render_gpu.cuda_device()
+
+
+def _release_gpu_memory() -> None:
+    torch = spatial_render_gpu.torch
+    if torch is not None:
+        try:
+            torch.cuda.empty_cache()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _early_brirs(model: HrtfModel, sample_rate: int, sources: list[tuple[str, np.ndarray]]) -> list[list[np.ndarray]]:
+    return [stem_early_brirs(model, sample_rate, source_id) for source_id, _ in sources]
+
+
+def stem_early_brirs(model: HrtfModel, sample_rate: int, source_id: str) -> list[np.ndarray]:
+    scene = STEM_SCENES.get(source_id, STEM_SCENES["other"])
+    centres = (0.0,) if scene.zones == 1 else ZONE_CENTERS_DEG
+    seed = zlib.crc32(source_id.encode("utf-8"))
+    return cached_resource(
+        ("early", SPATIAL_RENDER_VERSION, sample_rate, source_id),
+        lambda: [build_early_brir(model, sample_rate, scene, azimuth, seed=seed + zone)
+                 for zone, azimuth in enumerate(centres)],
+    )
+
+
+def scene_kernels(sample_rate: int) -> tuple[HrtfModel, DirectTable, np.ndarray, np.ndarray]:
     model = get_hrtf_model()
-    direct = build_direct_table(model, sample_rate)
-    ambient = build_ambient_filters(model, sample_rate)
-    late_brirs = build_late_brirs(model, sample_rate)
-    sources = load_scene_sources(mix, sample_rate, stem_paths or [])
-    late_input = np.zeros((2, length), dtype=np.float32)
-    timings: dict[str, float] = {}
+    direct = cached_resource(("direct", SPATIAL_RENDER_VERSION, sample_rate),
+                             lambda: build_direct_table(model, sample_rate))
+    ambient = cached_resource(("ambient", SPATIAL_RENDER_VERSION, sample_rate),
+                              lambda: build_ambient_filters(model, sample_rate))
+    late = cached_resource(("late", SPATIAL_RENDER_VERSION, sample_rate),
+                           lambda: build_late_brirs(model, sample_rate))
+    return model, direct, ambient, late
+
+
+def prepare_render_resources(sample_rate: int) -> None:
+    """Warm every kernel (and CUDA) for a sample rate, e.g. while Demucs separates."""
+    model, _, _, _ = scene_kernels(int(sample_rate))
+    for source_id in STEM_SCENES:
+        stem_early_brirs(model, int(sample_rate), source_id)
+    device = select_render_device()
+    if device is not None:
+        spatial_render_gpu.warm_up(device)
+
+
+def _render_sources_gpu(sources, sample_rate, model, direct, ambient, device, cancel) -> np.ndarray:
+    active = [(source_id, stereo) for source_id, stereo in sources if float(np.max(np.abs(stereo))) >= 1e-7]
+    if not active:
+        return np.zeros((2, sources[0][1].shape[1]), dtype=np.float32)
+    early = _early_brirs(model, sample_rate, active)
+    try:
+        return spatial_render_gpu.render_direct_and_early(active, sample_rate, direct, ambient, early, device, cancel)
+    finally:
+        _release_gpu_memory()
+
+
+def _render_sources_cpu(sources, sample_rate, model, direct, ambient, timings, cancel, progress) -> np.ndarray:
+    length = sources[0][1].shape[1]
+    early = _early_brirs(model, sample_rate, sources)
 
     def render_one(index: int, source_id: str, stereo: np.ndarray) -> np.ndarray | None:
         source_started = time.perf_counter()
@@ -736,18 +828,12 @@ def render_conductor_scene(
         if float(np.max(np.abs(stereo))) < 1e-7:
             return None
         binaural, zone_signals = render_source_stft(stereo, sample_rate, direct, ambient, scene.zones, cancel)
-        centres = (0.0,) if scene.zones == 1 else ZONE_CENTERS_DEG
-        for zone, azimuth in enumerate(centres):
-            brir = build_early_brir(model, sample_rate, scene, azimuth, seed=31 * index + zone)
+        for zone, brir in enumerate(early[index]):
             binaural += oaconvolve(zone_signals[zone : zone + 1], brir, mode="full", axes=-1)[:, :length]
         timings[source_id] = round(time.perf_counter() - source_started, 3)
         if progress is not None:
             progress(source_id)
         return binaural
-
-    for source_id, stereo in sources:
-        scene = STEM_SCENES.get(source_id, STEM_SCENES["other"])
-        late_input += stereo * (LATE_REFERENCE_GAIN * scene.late * scene.distance / LATE_REFERENCE_DISTANCE)
 
     output = np.zeros((2, length), dtype=np.float32)
     workers = max(1, min(len(sources), RENDER_WORKERS))
@@ -763,13 +849,60 @@ def render_conductor_scene(
             for future in futures:
                 future.cancel()
             raise
+    return output
+
+
+def render_conductor_scene(
+    mix_input: np.ndarray,
+    sample_rate: int,
+    stem_paths: list[Path] | None = None,
+    *,
+    cancel: Callable[[], None] | None = None,
+    progress: ProgressCallback | None = None,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Render the binaural conductor-podium scene. Returns ((2, n) float32, report)."""
+    started = time.perf_counter()
+    mix = _to_stereo(mix_input)
+    length = mix.shape[1]
+    model, direct, ambient, late_brirs = scene_kernels(sample_rate)
+    # The original's loudness and spectrum are measured on the CPU while the
+    # scene renders (on the GPU when there is one).
+    reference_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="spatial-reference")
+    reference_future = reference_pool.submit(
+        lambda: (integrated_loudness_bs1770(mix.T, sample_rate), third_octave_levels(mix, sample_rate)))
+    reference_pool.shutdown(wait=False)
+    sources = load_scene_sources(mix, sample_rate, stem_paths or [])
+    late_input = np.zeros((2, length), dtype=np.float32)
+    timings: dict[str, float] = {}
+
+    for source_id, stereo in sources:
+        scene = STEM_SCENES.get(source_id, STEM_SCENES["other"])
+        late_input += stereo * (LATE_REFERENCE_GAIN * scene.late * scene.distance / LATE_REFERENCE_DISTANCE)
+
+    device = select_render_device()
+    output = None
+    if device is not None:
+        try:
+            output = _render_sources_gpu(sources, sample_rate, model, direct, ambient, device, cancel)
+            spatial_render_gpu.convolve_add(output, late_input, late_brirs, device)
+            timings["device"] = "cuda"
+        except Exception as exc:  # noqa: BLE001 - CUDA OOM or driver trouble: use the CPU path
+            if isinstance(exc, AnalysisCancelledError):
+                raise
+            LOGGER.warning("CUDA spatial render failed (%s); falling back to the CPU renderer", exc)
+            device = None
+            output = None
+            _release_gpu_memory()
+    if output is None:
+        output = _render_sources_cpu(sources, sample_rate, model, direct, ambient, timings, cancel, progress)
+        if cancel is not None:
+            cancel()
+        for channel in range(2):
+            output += oaconvolve(late_input[channel : channel + 1], late_brirs[channel], mode="full",
+                                 axes=-1)[:, :length]
+        timings["device"] = "cpu"
     source_ids = [source_id for source_id, _ in sources]
     del sources
-
-    if cancel is not None:
-        cancel()
-    for channel in range(2):
-        output += oaconvolve(late_input[channel : channel + 1], late_brirs[channel], mode="full", axes=-1)[:, :length]
 
     # Remove the HRTF model's frontal propagation delay so the render stays
     # sample-aligned with the original mix and its stems.
@@ -778,21 +911,28 @@ def render_conductor_scene(
         output = np.pad(output[:, shift:], ((0, 0), (0, shift)))
 
     # Two passes: the second removes what the first FIR's finite resolution left.
+    reference_lufs, (centres, reference_db) = reference_future.result()
     correction = None
     for _ in range(2):
-        impulse, centres, step = spectral_match_filter(mix, output, sample_rate)
-        output = apply_linear_phase(output, impulse)
+        if device is not None:
+            _, rendered_db = spatial_render_gpu.third_octave_levels(output, sample_rate, device)
+        else:
+            _, rendered_db = third_octave_levels(output, sample_rate)
+        impulse, step = spectral_match_from_levels(centres, reference_db, rendered_db, sample_rate)
+        output = (spatial_render_gpu.apply_linear_phase(output, impulse, device) if device is not None
+                  else apply_linear_phase(output, impulse))
         correction = step if correction is None else correction + step
 
-    reference_lufs = integrated_loudness_bs1770(mix.T, sample_rate)
     rendered_lufs = integrated_loudness_bs1770(output.T, sample_rate)
     loudness_gain_db = float(np.clip(reference_lufs - rendered_lufs, -24.0, 24.0)) if reference_lufs > -70 else 0.0
     output *= 10 ** (loudness_gain_db / 20)
-    true_peak_db = db(estimate_true_peak_8x(output.T))
+    true_peak_db = db(spatial_render_gpu.true_peak_8x(output, device) if device is not None
+                      else estimate_true_peak_8x(output.T))
     headroom_db = min(0.0, TRUE_PEAK_CEILING_DB - true_peak_db)
     if headroom_db < 0:
         output *= 10 ** (headroom_db / 20)
-    final_lufs = integrated_loudness_bs1770(output.T, sample_rate)
+    # Pure gains: the loudness moves by exactly the applied dB.
+    final_lufs = rendered_lufs + loudness_gain_db + headroom_db
     report = {
         "version": SPATIAL_RENDER_VERSION,
         "sampleRate": int(sample_rate),
@@ -807,6 +947,7 @@ def render_conductor_scene(
             f"{centre:.0f}": round(float(value), 2) for centre, value in zip(centres, correction)
         },
         "renderSeconds": round(time.perf_counter() - started, 3),
+        "device": timings.pop("device", "cpu"),
         "sourceSeconds": timings,
         "durationSeconds": round(length / sample_rate, 3),
     }
@@ -863,3 +1004,7 @@ def render_spatial_scene_for_analysis(
     finally:
         temporary.unlink(missing_ok=True)
     return {"status": "completed", "cached": False, "path": relative, **report}
+
+
+# Imported last: the CUDA module reads this module's constants and helpers.
+from backend import spatial_render_gpu  # noqa: E402
