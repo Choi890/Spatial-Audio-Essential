@@ -62,6 +62,7 @@ function createTrackState() {
     spatialOutputCalibration: null,
     spatialQualityProfile: null,
     stemAlignmentProfile: null,
+    renderedSpatialScene: null,
   };
 }
 
@@ -420,6 +421,9 @@ async function analyzeFile(file) {
     studioView.setAnalysisPhase("decode", "분석 결과와 stem 오디오 정합성 확인 중");
     const separator = analysis.models.deepSeparator;
     const stemDecodeStarted = performance.now();
+    const renderedScenePromise = audioBuffer
+      ? loadRenderedSpatialScene(context, analysis, audioBuffer, run.signal)
+      : Promise.resolve(null);
     if (separator.status === "completed" && audioBuffer) {
       studioView.setBusy(true, separator.cached ? "캐시된 stem 디코딩 중" : "분리된 stem 디코딩 중");
       const decoded = await loadStemBuffers(context, analysis, audioBuffer, run.signal);
@@ -427,6 +431,8 @@ async function analyzeFile(file) {
       state.stemBuffers = decoded.stems;
       state.stemAlignmentProfile = decoded.alignment;
     }
+    state.renderedSpatialScene = await renderedScenePromise;
+    if (!run.isCurrent()) return;
     analysis.clientTiming.stemDecodeSeconds = (performance.now() - stemDecodeStarted) / 1000;
     const qualityStarted = performance.now();
     if (audioBuffer) analyzeSpatialQualityInputs(audioBuffer);
@@ -441,7 +447,9 @@ async function analyzeFile(file) {
     if (!run.isCurrent()) return;
     studioView.setAnalysisPhase("render", "공간 오디오 그래프와 시각화 준비 중");
     const calibrationStarted = performance.now();
-    if (audioBuffer) {
+    // The offline conductor scene is loudness-matched and peak-safe on the server,
+    // so only the real-time fallback needs the browser-side calibration pass.
+    if (audioBuffer && !state.renderedSpatialScene) {
       const calibration = await calibrateSpatialProcessedOutput(audioBuffer, analysis, { fast: true });
       if (!run.isCurrent()) return;
       state.spatialOutputCalibration = calibration;
@@ -565,7 +573,10 @@ async function calibrateSpatialProcessedOutput(buffer, analysis = state.analysis
     options.fast === true ? 2 : 4,
     buffer,
   );
-  const renderPlan = window.SpatialAudioRenderer.createRenderPlan(state, buffer, analysis, { visualMeters: false });
+  const renderPlan = window.SpatialAudioRenderer.createRenderPlan(state, buffer, analysis, {
+    visualMeters: false,
+    realtime: true,
+  });
   const sourcePeakDb = Number(renderPlan.snapshot.playbackCalibration?.estimatedTruePeakDb ?? analysis?.mix?.peakDb);
   const sourcePeak = Number.isFinite(sourcePeakDb) ? 10 ** (sourcePeakDb / 20) : 0;
   const renderPreview = async (calibration, previewOffset, measureLinear = false) => {
@@ -799,6 +810,17 @@ async function exportFullSpatialWav() {
   refs.exportButton.textContent = "Rendering…";
   let graph = null;
   try {
+    const renderedScene = state.renderedSpatialScene;
+    if (renderedScene?.buffer) {
+      // Already loudness-matched and held at -1 dBTP by the server renderer.
+      const outputBlob = await encodeWaveBlobAsync(renderedScene.buffer, { bitDepth: 24, float: false, gain: 1 });
+      downloadBlob(outputBlob, `${exportName} - Full Spatial 24bit.wav`);
+      const report = renderedScene.report || {};
+      studioView.showToast(
+        `Full Spatial WAV 완료 · ${report.renderLufs ?? "-"} LUFS-I · ${Number(report.truePeakDb ?? -1).toFixed(2)} dBTP`,
+      );
+      return;
+    }
     const context = new OfflineContext(2, frameCount, sampleRate);
     graph = createSpatialPlaybackGraph(context, buffer, state.analysis, { visualMeters: false });
     startGraphSources(graph, 0);
@@ -1296,6 +1318,31 @@ async function postAudioForAnalysis(file, signal) {
     throw new Error(message);
   }
   return response.json();
+}
+
+async function loadRenderedSpatialScene(context, analysis, referenceBuffer, signal) {
+  const render = analysis?.spatialRender;
+  if (!render || render.status !== "completed") return null;
+  try {
+    if (!isSafeOutputPath(render.path)) throw new Error("rendered scene path is not safe");
+    const response = await fetch(apiPath(`/outputs/${render.path}`), { signal });
+    if (!response.ok) throw new Error(`rendered scene request failed (${response.status})`);
+    const buffer = await context.decodeAudioData(await response.arrayBuffer());
+    if (buffer.numberOfChannels !== 2 || !isAlignedStemBuffer(buffer, referenceBuffer)) {
+      throw new Error("rendered scene does not match the source duration");
+    }
+    const matchDb = Number(render.originalMatchGainDb);
+    return {
+      buffer,
+      version: render.version || null,
+      originalMatchGain: Number.isFinite(matchDb) ? Math.pow(10, Math.min(0, matchDb) / 20) : 1,
+      report: render,
+    };
+  } catch (error) {
+    if (error?.name === "AbortError") throw error;
+    console.warn("Offline conductor scene unavailable; using the real-time renderer.", error);
+    return null;
+  }
 }
 
 async function loadStemBuffers(context, analysis, referenceBuffer, signal) {

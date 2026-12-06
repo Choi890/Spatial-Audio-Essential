@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import math
 import threading
 import time
@@ -29,10 +30,12 @@ from backend.features import (
     stft_magnitude,
 )
 from backend.audio_io import db, estimate_true_peak_8x, integrated_loudness_bs1770, load_audio
-from backend.separation import detect_demucs_device, inspect_demucs, raise_if_cancelled
+from backend.separation import AnalysisCancelledError, detect_demucs_device, inspect_demucs, raise_if_cancelled
+from backend.spatial_render import SPATIAL_RENDER_VERSION, offline_render_enabled, render_spatial_scene_for_analysis
 
+LOGGER = logging.getLogger("spatial_audio.analysis")
 MAX_BODY_BYTES = 420 * 1024 * 1024
-ANALYSIS_PROFILE_VERSION = "fullband-neutral-v8-fine-tempo"
+ANALYSIS_PROFILE_VERSION = "fullband-neutral-v9-conductor-render"
 
 
 @dataclass(frozen=True)
@@ -223,7 +226,73 @@ def analyze_audio_optimized(
     demucs_cache_key: str | None = None,
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
-    """CUDA 분리와 CPU 특성 분석을 겹쳐 전체 대기 시간을 줄인다."""
+    """CUDA 분리와 CPU 특성 분석을 겹쳐 전체 대기 시간을 줄인 뒤 오프라인 공간 장면을 렌더링한다."""
+    result = _analyze_audio_parallel(
+        input_path,
+        job_id=job_id,
+        output_dir=output_dir,
+        request_demucs=request_demucs,
+        demucs_model=demucs_model,
+        cache_key=cache_key,
+        demucs_cache_key=demucs_cache_key,
+        cancel_event=cancel_event,
+    )
+    result["spatialRender"] = attach_spatial_render(
+        input_path,
+        output_dir,
+        result,
+        cache_key=demucs_cache_key or cache_key or job_id,
+        cancel_event=cancel_event,
+    )
+    return result
+
+
+def attach_spatial_render(
+    input_path: Path,
+    output_dir: Path,
+    result: dict[str, Any],
+    *,
+    cache_key: str,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
+    """Render the conductor-podium binaural scene once the stems exist.
+
+    A failed render never fails the analysis: the browser then falls back to its
+    real-time renderer.
+    """
+    if not offline_render_enabled():
+        return {"status": "disabled", "version": SPATIAL_RENDER_VERSION}
+    separator = result.get("models", {}).get("deepSeparator", {})
+    stems = separator.get("stems", []) if separator.get("status") == "completed" else []
+    started = time.perf_counter()
+    try:
+        payload = render_spatial_scene_for_analysis(
+            input_path,
+            output_dir,
+            cache_key=cache_key,
+            stem_relative_paths=[str(path) for path in stems],
+            cancel_event=cancel_event,
+        )
+    except AnalysisCancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - the real-time renderer is the fallback
+        LOGGER.exception("Offline spatial render failed for %s", input_path.name)
+        return {"status": "failed", "version": SPATIAL_RENDER_VERSION, "reason": type(exc).__name__}
+    result.setdefault("analysisTiming", {})["spatialRenderSeconds"] = round(time.perf_counter() - started, 3)
+    return payload
+
+
+def _analyze_audio_parallel(
+    input_path: Path,
+    *,
+    job_id: str,
+    output_dir: Path,
+    request_demucs: bool,
+    demucs_model: str,
+    cache_key: str | None,
+    demucs_cache_key: str | None,
+    cancel_event: threading.Event | None,
+) -> dict[str, Any]:
     started = time.perf_counter()
     options = dict(job_id=job_id, output_dir=output_dir, demucs_model=demucs_model,
                    cache_key=cache_key, demucs_cache_key=demucs_cache_key, cancel_event=cancel_event)

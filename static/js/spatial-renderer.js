@@ -495,7 +495,10 @@
     function createOriginalPlaybackGraph(context, buffer, analysis, options = {}) {
       const source = createBufferSource(context, buffer);
       const master = context.createGain();
-      const measuredGain = Number(state.spatialOutputCalibration?.originalMatchGain);
+      const renderedScene = getRenderedSpatialScene();
+      const measuredGain = renderedScene
+        ? Number(renderedScene.originalMatchGain)
+        : Number(state.spatialOutputCalibration?.originalMatchGain);
       const outputGainScale =
         options.matchSpatial !== false && Number.isFinite(measuredGain) && measuredGain > 0
           ? clamp(measuredGain, 0.05, 4.5)
@@ -518,7 +521,57 @@
       };
     }
 
+    function getRenderedSpatialScene() {
+      const scene = state.renderedSpatialScene;
+      return scene && scene.buffer ? scene : null;
+    }
+
+    // The server renders the conductor-podium scene offline (per time-frequency
+    // bin primary/ambient extraction, HRTF placement, image-source early
+    // reflections, binaural late field, spectral and loudness match). Playback is
+    // then a single bit-transparent buffer; stems only drive the visual meters.
+    function createRenderedScenePlaybackGraph(context, analysis, scene, options = {}) {
+      const source = createBufferSource(context, scene.buffer);
+      const master = context.createGain();
+      master.gain.value = 1;
+      source.connect(master).connect(context.destination);
+      const liveMeter = createLiveInstrumentMeter(context, master);
+      const sources = [source];
+      const nodes = [master, ...liveMeter.nodes];
+      const stemAnalysisMeters = { byId: {}, nodes: [] };
+      if (options.visualMeters !== false) {
+        getSpatialStemItems(analysis).forEach((stem) => {
+          const stemSource = createBufferSource(context, stem.buffer);
+          stemSource.spatialAlignmentOffsetSeconds = Number(stem.alignmentOffsetSeconds) || 0;
+          const meter = createStemMeterTap(context, stemSource);
+          sources.push(stemSource);
+          nodes.push(...meter.nodes);
+          stemAnalysisMeters.byId[stem.id] = meter;
+        });
+      }
+      return {
+        mode: "spatial",
+        renderedScene: true,
+        renderVersion: scene.version || null,
+        source,
+        sources,
+        master,
+        outputGainScale: 1,
+        analyser: liveMeter.analyser,
+        frequencyData: liveMeter.frequencyData,
+        timeData: liveMeter.timeData,
+        stemAnalysisMeters,
+        previousLiveScores: {},
+        spatialLayer: null,
+        nodes,
+      };
+    }
+
     function createSpatialPlaybackGraph(context, buffer, analysis, options = {}) {
+      const renderedScene = options.ignoreStems === true || options.realtime === true ? null : getRenderedSpatialScene();
+      if (renderedScene) {
+        return createRenderedScenePlaybackGraph(context, analysis, renderedScene, options);
+      }
       const source = createBufferSource(context, buffer);
       const output = createPassthroughOutputChain(context, analysis, "spatial", options);
       const spatialLayer = createFullSpatialLayer(context, {
@@ -2559,10 +2612,12 @@
       hrtfImpulseCache: source.hrtfImpulseCache,
       compositeDirectionalImpulseCache: source.compositeDirectionalImpulseCache,
       decorrelatorImpulseCache: source.decorrelatorImpulseCache,
+      renderedSpatialScene: source.renderedSpatialScene || null,
     });
     const renderOptions = freeze({
       stageWidth: options.stageWidth,
       ignoreStems: options.ignoreStems === true,
+      realtime: options.realtime === true,
       visualMeters: options.visualMeters !== false,
     });
     const renderer = createRenderer(snapshot);

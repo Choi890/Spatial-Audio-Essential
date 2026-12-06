@@ -11,7 +11,9 @@ module.exports = defineConfig({
     command: "python -m uvicorn app:app --host 127.0.0.1 --port 8769",
     url: "http://127.0.0.1:8769/api/health",
     // Keep the test server's startup cleanup away from the real data/outputs cache.
-    env: { SPATIAL_WORKSPACE_DIR: "output/playwright/workspace" },
+    // The browser renderer specs exercise the real-time path, so the server skips
+    // the offline conductor render; its own spec mocks the rendered scene.
+    env: { SPATIAL_WORKSPACE_DIR: "output/playwright/workspace", SPATIAL_OFFLINE_RENDER: "0" },
     reuseExistingServer: !process.env.CI,
     timeout: 20_000
   },

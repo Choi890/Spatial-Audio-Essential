@@ -560,6 +560,7 @@ def read_cached_analysis(file_hash: str, filename: str) -> dict[str, Any] | None
         not isinstance(payload, dict)
         or payload.get("analysisProfile") != ANALYSIS_PROFILE_VERSION
         or not cached_stem_paths_exist(payload)
+        or not cached_spatial_render_exists(payload)
     ):
         path.unlink(missing_ok=True)
         return None
@@ -602,6 +603,19 @@ def cached_stem_paths_exist(payload: dict[str, Any]) -> bool:
     except (OSError, ValueError):
         return False
     return True
+
+
+def cached_spatial_render_exists(payload: dict[str, Any]) -> bool:
+    render = payload.get("spatialRender")
+    if not isinstance(render, dict) or render.get("status") != "completed":
+        return True
+    try:
+        output_root = OUTPUT_DIR.resolve()
+        candidate = (OUTPUT_DIR / str(render.get("path", ""))).resolve()
+        candidate.relative_to(output_root)
+        return candidate.is_file()
+    except (OSError, ValueError):
+        return False
 
 
 def write_cached_analysis(file_hash: str, payload: dict[str, Any]) -> None:
