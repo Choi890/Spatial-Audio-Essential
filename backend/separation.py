@@ -48,7 +48,7 @@ DEMUCS_CACHE_PRUNE_INTERVAL_SECONDS = 6 * 60 * 60
 DEMUCS_QUALITY_PROFILE = "spatial-q3-adaptive6-batched-fp32"
 
 
-DEMUCS_POSTPROCESS_VERSION = "softmask-v2-hybrid"
+DEMUCS_POSTPROCESS_VERSION = "softmask-v3-float-common-scale"
 
 
 DEMUCS_CACHE_LAYOUT_VERSION = "content-v3"
@@ -58,6 +58,11 @@ DEMUCS_AUXILIARY_MODEL = "htdemucs_6s"
 
 
 DEMUCS_SHIFTS = read_int_env("SPATIAL_DEMUCS_SHIFTS", 2, 1, 10)
+
+
+# The six-stem pass only proposes guitar/piano candidates. Measured on an RTX 4070
+# Laptop GPU, one shift instead of two saves about 2.5 s per minute of audio.
+DEMUCS_AUXILIARY_SHIFTS = read_int_env("SPATIAL_DEMUCS_AUX_SHIFTS", DEMUCS_SHIFTS, 1, 10)
 
 
 DEMUCS_OVERLAP = read_float_env("SPATIAL_DEMUCS_OVERLAP", 0.36, 0.1, 0.75)
@@ -135,12 +140,14 @@ def inspect_demucs(
         "postprocess": DEMUCS_POSTPROCESS_VERSION,
         "device": device,
         "shifts": DEMUCS_SHIFTS,
+        "auxiliaryShifts": DEMUCS_AUXILIARY_SHIFTS,
         "overlap": round(DEMUCS_OVERLAP, 3),
         "segment": DEMUCS_SEGMENT_SECONDS,
         "jobs": DEMUCS_JOBS,
         "gpuBatchSize": DEMUCS_GPU_BATCH_SIZE if device == "cuda" else 1,
         "precision": "float32",
-        "intermediateFormat": "pcm24",
+        "intermediateFormat": "float32",
+        "stemFormat": "float32",
     }
     payload: dict[str, Any] = {
         "name": f"Demucs / {allowed_models[model_name]} + adaptive 6-stem",
@@ -234,15 +241,18 @@ def inspect_demucs(
                              else time.perf_counter() - auxiliary_started)
 
         postprocess_started = time.perf_counter()
-        stems, hybrid_profile = build_adaptive_hybrid_stems(
+        # Build the whole stem set beside `final` and publish it with one rename, so an
+        # interrupted write can never leave a partial set that passes the cache check.
+        staging_root = stem_root / "final.staging"
+        _, hybrid_profile = build_adaptive_hybrid_stems(
             primary_stems,
             auxiliary_stems,
-            final_root,
+            staging_root,
             enhance=True,
         )
         if auxiliary_reason:
             hybrid_profile["fallbackReason"] = auxiliary_reason
-        stem_quality = read_stem_quality(final_root)
+        stem_quality = read_stem_quality(staging_root)
         for stem_id, candidate in hybrid_profile.get("candidates", {}).items():
             if stem_id in stem_quality:
                 stem_quality[stem_id].update({
@@ -250,13 +260,15 @@ def inspect_demucs(
                     "sourceModel": DEMUCS_AUXILIARY_MODEL,
                     "adaptivelyAccepted": True,
                 })
-        write_stem_quality(final_root, stem_quality)
-        write_hybrid_stem_profile(final_root, hybrid_profile)
+        write_stem_quality(staging_root, stem_quality)
+        write_hybrid_stem_profile(staging_root, hybrid_profile)
+        raise_if_cancelled(cancel_event)
+        publish_stem_directory(staging_root, final_root)
+        stems = collect_demucs_stem_paths(final_root)
         postprocess_seconds = time.perf_counter() - postprocess_started
         # 최종 Stem과 품질 메타데이터만 캐시해 이중 모델의 임시 출력을 남기지 않는다.
         shutil.rmtree(primary_root, ignore_errors=True)
         shutil.rmtree(auxiliary_root, ignore_errors=True)
-        raise_if_cancelled(cancel_event)
         payload["status"] = "completed"
         payload["cached"] = False
         payload["stems"] = [str(path.relative_to(output_dir)).replace("\\", "/") for path in stems]
@@ -298,6 +310,7 @@ def build_demucs_cache_id(cache_key: str | None, model_name: str) -> str:
         DEMUCS_CACHE_LAYOUT_VERSION, cache_key, model_name, DEMUCS_QUALITY_PROFILE,
         DEMUCS_POSTPROCESS_VERSION, DEMUCS_AUXILIARY_MODEL,
         DEMUCS_SHIFTS, DEMUCS_OVERLAP, DEMUCS_SEGMENT_SECONDS,
+        *([DEMUCS_AUXILIARY_SHIFTS] if DEMUCS_AUXILIARY_SHIFTS != DEMUCS_SHIFTS else []),
     ], ensure_ascii=True, separators=(",", ":"))
     return f"{DEMUCS_CACHE_LAYOUT_VERSION}_{hashlib.sha256(identity.encode('utf-8')).hexdigest()}"
 
@@ -409,17 +422,20 @@ def run_demucs_model(
         "--device",
         device,
         "--shifts",
-        str(DEMUCS_SHIFTS),
+        str(DEMUCS_AUXILIARY_SHIFTS if model_name == DEMUCS_AUXILIARY_MODEL else DEMUCS_SHIFTS),
         "--overlap",
         f"{DEMUCS_OVERLAP:.3f}",
         "--segment",
         str(DEMUCS_SEGMENT_SECONDS),
         "-j",
         str(DEMUCS_JOBS),
-        # 최종 출력도 PCM 24-bit이므로, 대용량 중간 float WAV를 만들 필요가 없다.
-        "--int24",
+        # Float intermediates keep stem peaks above 0 dBFS. Integer output forced a
+        # per-file "rescale" that gave each stem its own gain, so stems no longer summed
+        # to the mix. Upstream demucs.separate (CPU) only offers rescale/clamp; with float
+        # output its rescale acts only on a stem whose peak exceeds about 0.99.
+        "--float32",
         "--clip-mode",
-        "rescale",
+        "none" if device == "cuda" else "rescale",
         "--out",
         str(output_root),
         str(input_path),
@@ -428,7 +444,8 @@ def run_demucs_model(
         command.extend(["--batch-size", str(DEMUCS_GPU_BATCH_SIZE)])
         if auxiliary_output_root is not None:
             command.extend(["--auxiliary-out", str(auxiliary_output_root),
-                            "--auxiliary-model", DEMUCS_AUXILIARY_MODEL])
+                            "--auxiliary-model", DEMUCS_AUXILIARY_MODEL,
+                            "--auxiliary-shifts", str(DEMUCS_AUXILIARY_SHIFTS)])
     run_cancellable_command(command, cancel_event=cancel_event, timeout_seconds=900)
 
 
@@ -622,8 +639,15 @@ def build_adaptive_hybrid_stems(
         enhance_demucs_stems(paths, final_root, audio=final_audio, sample_rate=sample_rate)
     else:
         for stem_id, data in final_audio.items():
-            sf.write(str(final_root / f"{stem_id}.wav"), data, sample_rate, subtype="PCM_24")
+            sf.write(str(final_root / f"{stem_id}.wav"), data, sample_rate, subtype="FLOAT")
     return collect_demucs_stem_paths(final_root), profile
+
+
+def publish_stem_directory(staging_root: Path, final_root: Path) -> None:
+    """Replace `final_root` with a fully written staging directory by renaming it."""
+    if final_root.exists():
+        shutil.rmtree(final_root)
+    staging_root.replace(final_root)
 
 
 def read_json_dict(path: Path, default: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -736,11 +760,10 @@ def enhance_demucs_stems(stem_paths: list[Path], stem_root: Path, *,
         sample_mask = resample_mask(smooth_mask, len(data), hop)
         enhanced = data * sample_mask[:, None]
         enhanced = remove_dc_and_apply_fade(enhanced, reference_sr)
-        peak = float(np.max(np.abs(enhanced)) + 1e-9)
-        if peak > 0.995:
-            enhanced *= np.float32(0.995 / peak)
+        # Float WAV keeps peaks above 0 dBFS, so no stem is rescaled on its own and the
+        # stems keep one common gain relative to the mix. Playback has its own peak guard.
         try:
-            sf.write(str(item["path"]), enhanced, reference_sr, subtype="PCM_24")
+            sf.write(str(item["path"]), enhanced, reference_sr, subtype="FLOAT")
         except Exception:
             if audio is not None:
                 raise

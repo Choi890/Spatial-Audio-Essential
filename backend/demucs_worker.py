@@ -105,9 +105,11 @@ def main():
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("-j", type=int, default=1)
     parser.add_argument("--int24", action="store_true")
+    parser.add_argument("--float32", action="store_true")
     parser.add_argument("--clip-mode", default="rescale")
     parser.add_argument("--auxiliary-out", type=Path)
     parser.add_argument("--auxiliary-model", default="htdemucs_6s")
+    parser.add_argument("--auxiliary-shifts", type=int)
     args = parser.parse_args()
 
     import torch
@@ -119,7 +121,7 @@ def main():
     random.seed(13)
     audio_cache = {}
 
-    def separate(name, output_root):
+    def separate(name, output_root, shifts):
         started = time.perf_counter()
         model = get_model(name).cpu().eval()
         audio_key = (model.audio_channels, model.samplerate)
@@ -131,23 +133,24 @@ def main():
                 std = torch.tensor(1.0)
             audio_cache[audio_key] = ((wav - mean) / std, mean, std)
         normalized, mean, std = audio_cache[audio_key]
-        sources = apply_batched(model, normalized[None], shifts=args.shifts, overlap=args.overlap,
+        sources = apply_batched(model, normalized[None], shifts=shifts, overlap=args.overlap,
                                 segment=args.segment, batch_size=max(1, args.batch_size), device=args.device)[0]
         sources = sources * std + mean
         destination = output_root / name / args.track.stem
         destination.mkdir(parents=True, exist_ok=True)
         for stem_name, source in zip(model.sources, sources):
             save_audio(source, str(destination / f"{stem_name}.wav"), samplerate=model.samplerate,
-                       clip=args.clip_mode, bits_per_sample=24)
+                       clip=args.clip_mode, bits_per_sample=24, as_float=args.float32)
         elapsed = time.perf_counter() - started
         print(f"Demucs {name}: {elapsed:.3f}s", flush=True)
         return elapsed
 
-    timing = {"primarySeconds": separate(args.name, args.out)}
+    timing = {"primarySeconds": separate(args.name, args.out, args.shifts)}
     if args.auxiliary_out is not None:
         started = time.perf_counter()
         try:
-            timing["auxiliarySeconds"] = separate(args.auxiliary_model, args.auxiliary_out)
+            auxiliary_shifts = args.shifts if args.auxiliary_shifts is None else args.auxiliary_shifts
+            timing["auxiliarySeconds"] = separate(args.auxiliary_model, args.auxiliary_out, auxiliary_shifts)
         except Exception as exc:
             timing["auxiliarySeconds"] = time.perf_counter() - started
             timing["auxiliaryReason"] = f"{type(exc).__name__}: {exc}"[-400:]

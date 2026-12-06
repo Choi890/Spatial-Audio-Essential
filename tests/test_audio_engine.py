@@ -12,8 +12,9 @@ import numpy as np
 import soundfile as sf
 
 from backend.audio_io import AudioChannelLayoutError, estimate_true_peak_8x, integrated_loudness_bs1770, load_audio, measure_master_output
+import backend.separation as separation
 from backend.separation import DEMUCS_SHIFTS, DEMUCS_QUALITY_PROFILE, build_adaptive_hybrid_stems, build_demucs_cache_id, cached_demucs_stems_match_source, enhance_demucs_stems, read_stem_quality, run_cancellable_command, run_demucs_model, AnalysisCancelledError
-from backend.audio_engine import analyze_audio, analyze_audio_optimized, resample_linear
+from backend.audio_engine import analyze_audio, analyze_audio_optimized, make_waveform_preview, resample_linear
 
 
 class AudioEngineRegressionTests(unittest.TestCase):
@@ -42,7 +43,7 @@ class AudioEngineRegressionTests(unittest.TestCase):
         self.assertIs(result["models"]["deepSeparator"], separator)
         self.assertEqual(result["analysisExecution"], "parallel-cpu-features-cuda-demucs")
 
-    def test_demucs_uses_single_shift_and_pcm24_intermediates(self) -> None:
+    def test_demucs_keeps_common_gain_with_float_intermediates(self) -> None:
         with patch("backend.separation.run_cancellable_command") as runner:
             run_demucs_model(
                 Path("song.flac"),
@@ -53,10 +54,27 @@ class AudioEngineRegressionTests(unittest.TestCase):
             )
         command = runner.call_args.args[0]
         self.assertEqual(command[command.index("--shifts") + 1], str(DEMUCS_SHIFTS))
-        self.assertIn("--int24", command)
-        self.assertNotIn("--float32", command)
+        self.assertIn("--float32", command)
+        self.assertNotIn("--int24", command)
+        # Per-file rescale gives each stem its own gain; the CUDA worker disables it.
+        self.assertEqual(command[command.index("--clip-mode") + 1], "none")
         self.assertIn("backend.demucs_worker", command)
         self.assertIn("--batch-size", command)
+
+    def test_auxiliary_shift_setting_reaches_both_runners_and_the_cache_id(self) -> None:
+        import backend.separation as module
+        baseline = build_demucs_cache_id("a" * 64, "htdemucs_ft")
+        with patch.object(module, "DEMUCS_AUXILIARY_SHIFTS", 1),                 patch("backend.separation.run_cancellable_command") as runner:
+            run_demucs_model(Path("s.wav"), Path("o"), "htdemucs_ft", "cuda", cancel_event=None,
+                             auxiliary_output_root=Path("aux"))
+            cuda = runner.call_args.args[0]
+            run_demucs_model(Path("s.wav"), Path("o"), module.DEMUCS_AUXILIARY_MODEL, "cpu", cancel_event=None)
+            cpu_aux = runner.call_args.args[0]
+            changed = build_demucs_cache_id("a" * 64, "htdemucs_ft")
+        self.assertEqual(cuda[cuda.index("--auxiliary-shifts") + 1], "1")
+        self.assertEqual(cuda[cuda.index("--shifts") + 1], str(DEMUCS_SHIFTS))
+        self.assertEqual(cpu_aux[cpu_aux.index("--shifts") + 1], "1")
+        self.assertNotEqual(changed, baseline)
 
     def test_cpu_separator_keeps_upstream_runner(self) -> None:
         with patch("backend.separation.run_cancellable_command") as runner:
@@ -229,7 +247,7 @@ class AudioEngineRegressionTests(unittest.TestCase):
         image = result["stereoImage"]
         self.assertEqual(separator["model"], "htdemucs_ft")
         self.assertEqual(separator["qualityProfile"], DEMUCS_QUALITY_PROFILE)
-        self.assertEqual(separator["postprocess"], "softmask-v2-hybrid")
+        self.assertEqual(separator["postprocess"], "softmask-v3-float-common-scale")
         self.assertEqual(separator["auxiliaryModel"], "htdemucs_6s")
         self.assertIn("shifts", separator["settings"])
         self.assertGreater(image["pan"], 0.2)
@@ -267,7 +285,30 @@ class AudioEngineRegressionTests(unittest.TestCase):
                 self.assertGreater(metrics["spatialWeight"], 0.6, stem_id)
                 data, _ = sf.read(root / f"{stem_id}.wav", always_2d=True, dtype="float32")
                 self.assertTrue(np.all(np.isfinite(data)))
-                self.assertEqual(sf.info(root / f"{stem_id}.wav").subtype, "PCM_24")
+                self.assertEqual(sf.info(root / f"{stem_id}.wav").subtype, "FLOAT")
+
+    def test_stem_enhancement_keeps_one_gain_for_stems_above_full_scale(self) -> None:
+        # A loud master can give one stem peaks above 0 dBFS. Rescaling that stem alone
+        # changes its level relative to the others, so the stems stop summing to the mix.
+        sample_rate = 22050
+        timeline = np.arange(sample_rate, dtype=np.float32) / sample_rate
+        stems = {
+            "vocals": np.sin(2 * np.pi * 440 * timeline) * 0.3,
+            "other": np.sin(2 * np.pi * 880 * timeline) * 0.3,
+            "drums": np.sin(2 * np.pi * 120 * timeline) * 1.4,
+            "bass": np.sin(2 * np.pi * 80 * timeline) * 0.4,
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            paths = []
+            for stem_id, mono in stems.items():
+                path = root / f"{stem_id}.wav"
+                sf.write(path, np.column_stack([mono, mono]), sample_rate, subtype="FLOAT")
+                paths.append(path)
+            quality = enhance_demucs_stems(paths, root)
+            drums, _ = sf.read(root / "drums.wav", always_2d=True, dtype="float32")
+            self.assertGreater(float(np.max(np.abs(drums))), 1.0)
+            self.assertGreater(quality["drums"]["peakDb"], 0.0)
 
     def test_adaptive_hybrid_promotes_clean_candidates_and_preserves_the_sum(self) -> None:
         sample_rate = 24000
@@ -313,7 +354,7 @@ class AudioEngineRegressionTests(unittest.TestCase):
             )
             final_sum = None
             for path in final_paths:
-                self.assertEqual(sf.info(path).subtype, "PCM_24")
+                self.assertEqual(sf.info(path).subtype, "FLOAT")
                 data, _ = sf.read(path, always_2d=True, dtype="float32")
                 final_sum = data if final_sum is None else final_sum + data
             primary_sum = sum(
@@ -370,6 +411,60 @@ class AudioEngineRegressionTests(unittest.TestCase):
         self.assertIn("guitar", profile["rejected"])
         self.assertEqual({path.stem for path in final_paths}, {"vocals", "other", "drums", "bass"})
 
+
+    def test_waveform_preview_accepts_inputs_shorter_than_its_width(self) -> None:
+        self.assertEqual(make_waveform_preview(np.zeros(0, np.float32), 720), [])
+        self.assertEqual(len(make_waveform_preview(np.ones(300, np.float32), 720)), 300)
+        self.assertEqual(len(make_waveform_preview(np.ones(44100, np.float32), 720)), 720)
+
+    def test_very_short_audio_completes_analysis(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "blip.wav"
+            sf.write(path, np.full((300, 2), 0.1, np.float32), 44100)
+            result = analyze_audio(path, job_id="blip", output_dir=Path(temp))
+            self.assertEqual(len(result["waveform"]), 300)
+            self.assertEqual(result["tempo"], {"bpm": 0.0, "confidence": 0.0})
+
+    def _fake_primary_separation(self, sample_rate: int = 24000):
+        timeline = np.arange(sample_rate, dtype=np.float64) / sample_rate
+        tones = {"vocals": 330, "drums": 120, "bass": 70, "other": 1510}
+
+        def run(input_path, output_root, model_name, device, **_):
+            if model_name == separation.DEMUCS_AUXILIARY_MODEL:
+                raise RuntimeError("auxiliary pass unavailable in this test")
+            output_root.mkdir(parents=True, exist_ok=True)
+            for stem_id, frequency in tones.items():
+                mono = np.sin(2 * np.pi * frequency * timeline) * 0.1
+                sf.write(output_root / f"{stem_id}.wav", np.column_stack([mono, mono]), sample_rate, subtype="FLOAT")
+
+        return run, timeline
+
+    def test_stem_cache_is_published_only_when_complete(self) -> None:
+        run, timeline = self._fake_primary_separation()
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "song.wav"
+            sf.write(source, np.column_stack([timeline, timeline]) * 0.0, 24000)
+            common = dict(cache_key="a" * 64, model="htdemucs_ft")
+            with patch("backend.separation.detect_demucs_device", return_value="cpu"), \
+                    patch("backend.separation.importlib.util.find_spec", return_value=object()), \
+                    patch("backend.separation.run_demucs_model", side_effect=run), \
+                    patch("backend.separation.enhance_demucs_stems", side_effect=OSError("disk full")):
+                failed = separation.inspect_demucs(True, source, root, "job", **common)
+            self.assertEqual(failed["status"], "failed")
+            stem_root = root / "_cache" / "demucs" / build_demucs_cache_id(common["cache_key"], "htdemucs_ft")
+            self.assertFalse((stem_root / "final").exists(), "a failed write must not leave a cacheable set")
+
+            with patch("backend.separation.detect_demucs_device", return_value="cpu"), \
+                    patch("backend.separation.importlib.util.find_spec", return_value=object()), \
+                    patch("backend.separation.run_demucs_model", side_effect=run):
+                completed = separation.inspect_demucs(True, source, root, "job", **common)
+            self.assertEqual(completed["status"], "completed")
+            self.assertEqual(len(completed["stems"]), 4)
+            self.assertTrue((stem_root / "final" / "stem_quality.json").is_file())
+            self.assertTrue((stem_root / "final" / "hybrid_stem_profile.json").is_file())
+            self.assertFalse((stem_root / "final.staging").exists())
+            self.assertTrue(all((root / path).is_file() for path in completed["stems"]))
 
 if __name__ == "__main__":
     unittest.main()

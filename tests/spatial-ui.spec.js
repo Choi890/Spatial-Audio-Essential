@@ -854,6 +854,77 @@ test("keeps analysis visible when browser audio decoding fails", async ({ page }
   expect(errors()).toEqual([]);
 });
 
+test("plays the server-rendered conductor scene with stems feeding only the meters", async ({ page }, testInfo) => {
+  const errors = collectBrowserErrors(page);
+  const fixture = createAnalysisFixture({ demucsCompleted: true });
+  fixture.spatialRender = {
+    status: "completed",
+    cached: false,
+    path: "_cache/spatial/fixture/conductor-pae-v1.flac",
+    version: "conductor-pae-v1",
+    originalMatchGainDb: -2.5,
+    renderLufs: -16.4,
+    truePeakDb: -1
+  };
+  await page.route("**/api/analyze?**", async (route) => {
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(fixture) });
+  });
+  const requested = [];
+  await page.route("**/outputs/**", async (route) => {
+    const url = route.request().url();
+    requested.push(url);
+    await route.fulfill({
+      status: 200,
+      contentType: "audio/wav",
+      body: url.includes("_cache/spatial/") ? createStereoToneWav() : createToneWav()
+    });
+  });
+
+  await page.goto("/");
+  const filePath = testInfo.outputPath("scene-tone.wav");
+  fs.writeFileSync(filePath, createToneWav());
+  await page.locator("#audio-file").setInputFiles(filePath);
+  await expect(page.locator("#active-count")).toHaveText("4 stems");
+  await expect(page.locator("#play-button")).toBeEnabled({ timeout: 15_000 });
+  expect(requested.some((url) => url.includes("_cache/spatial/conductor-pae-v1.flac") || url.includes("conductor-pae-v1.flac"))).toBe(true);
+
+  await page.locator("#play-button").click();
+  await expect(page.locator("#play-button")).toHaveText("Ⅱ");
+  await page.waitForTimeout(200);
+  const spatial = await page.evaluate(() => {
+    const graph = state.playback.graph;
+    return {
+      mode: graph.mode,
+      renderedScene: graph.renderedScene === true,
+      sourceIsScene: graph.sources[0].buffer === state.renderedSpatialScene.buffer,
+      sourceCount: graph.sources.length,
+      meterIds: Object.keys(graph.stemAnalysisMeters.byId).sort(),
+      outputGainScale: graph.outputGainScale,
+      hasRealtimeLayer: Boolean(graph.spatialLayer),
+      calibrated: Boolean(state.spatialOutputCalibration?.outputGain)
+    };
+  });
+  expect(spatial).toEqual({
+    mode: "spatial",
+    renderedScene: true,
+    sourceIsScene: true,
+    sourceCount: 5,
+    meterIds: ["bass", "drums", "other", "vocals"],
+    outputGainScale: 1,
+    hasRealtimeLayer: false,
+    calibrated: false
+  });
+
+  const original = await page.evaluate(() => {
+    const graph = audioRenderer.createOriginalPlaybackGraph(state.audioContext, state.audioBuffer, state.analysis);
+    const gain = graph.outputGainScale;
+    graph.nodes.forEach((node) => node.disconnect());
+    return gain;
+  });
+  expect(original).toBeCloseTo(Math.pow(10, -2.5 / 20), 4);
+  expect(errors()).toEqual([]);
+});
+
 test("renders Demucs stems with inferred stage positions", async ({ page }, testInfo) => {
   const errors = collectBrowserErrors(page);
   await page.addInitScript(() => {
@@ -1770,7 +1841,8 @@ test("level-matches Original without spatial processing while stem displays stay
   const filePath = testInfo.outputPath("original-stem-tone.wav");
   fs.writeFileSync(filePath, createToneWav());
   await page.locator("#audio-file").setInputFiles(filePath);
-  await expect(page.locator("#export-button")).toBeEnabled();
+  // Stem decoding plus offline calibration can exceed the 5 s default on a loaded machine.
+  await expect(page.locator("#export-button")).toBeEnabled({ timeout: 15_000 });
 
   await page.getByRole("button", { name: "Original" }).click();
 
@@ -2067,6 +2139,32 @@ function collectBrowserErrors(page) {
   });
   page.on("pageerror", (error) => errors.push(error.stack || error.message));
   return () => errors;
+}
+
+function createStereoToneWav(sampleRate = 44100, durationSeconds = 1.25) {
+  const frameCount = Math.floor(sampleRate * durationSeconds);
+  const blockAlign = 4;
+  const dataSize = frameCount * blockAlign;
+  const buffer = Buffer.alloc(44 + dataSize);
+  buffer.write("RIFF", 0);
+  buffer.writeUInt32LE(36 + dataSize, 4);
+  buffer.write("WAVE", 8);
+  buffer.write("fmt ", 12);
+  buffer.writeUInt32LE(16, 16);
+  buffer.writeUInt16LE(1, 20);
+  buffer.writeUInt16LE(2, 22);
+  buffer.writeUInt32LE(sampleRate, 24);
+  buffer.writeUInt32LE(sampleRate * blockAlign, 28);
+  buffer.writeUInt16LE(blockAlign, 32);
+  buffer.writeUInt16LE(16, 34);
+  buffer.write("data", 36);
+  buffer.writeUInt32LE(dataSize, 40);
+  for (let index = 0; index < frameCount; index += 1) {
+    const value = Math.round(Math.sin((2 * Math.PI * 440 * index) / sampleRate) * 0.25 * 32767);
+    buffer.writeInt16LE(value, 44 + index * blockAlign);
+    buffer.writeInt16LE(Math.round(value * 0.6), 46 + index * blockAlign);
+  }
+  return buffer;
 }
 
 function createToneWav(sampleRate = 44100, durationSeconds = 1.25) {

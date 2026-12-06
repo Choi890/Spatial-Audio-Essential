@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import math
 import threading
 import time
@@ -17,8 +18,7 @@ from backend.features import (
     clamp_curve,
     clamp_value,
     compress_series,
-    estimate_tempo,
-    estimate_tempo_confidence,
+    estimate_tempo_with_confidence,
     mel_filterbank,
     normalize_curve,
     resample_linear,
@@ -30,10 +30,17 @@ from backend.features import (
     stft_magnitude,
 )
 from backend.audio_io import db, estimate_true_peak_8x, integrated_loudness_bs1770, load_audio
-from backend.separation import detect_demucs_device, inspect_demucs, raise_if_cancelled
+from backend.separation import AnalysisCancelledError, detect_demucs_device, inspect_demucs, raise_if_cancelled
+from backend.spatial_render import (
+    SPATIAL_RENDER_VERSION,
+    offline_render_enabled,
+    prepare_render_resources,
+    render_spatial_scene_for_analysis,
+)
 
+LOGGER = logging.getLogger("spatial_audio.analysis")
 MAX_BODY_BYTES = 420 * 1024 * 1024
-ANALYSIS_PROFILE_VERSION = "fullband-neutral-v7-batched"
+ANALYSIS_PROFILE_VERSION = "fullband-neutral-v9-conductor-render"
 
 
 @dataclass(frozen=True)
@@ -120,7 +127,8 @@ def analyze_audio(
     chroma = chromagram_from_magnitude(power, freqs)
     raise_if_cancelled(cancel_event)
 
-    tempo = estimate_tempo(onset_env, ANALYSIS_SR, hop_length)
+    # Tempo uses its own fine onset hop; the timeline hop grows to 8192 on long tracks.
+    tempo, tempo_confidence = estimate_tempo_with_confidence(mono_analysis, ANALYSIS_SR)
 
     feature_started = time.perf_counter()
     nmf_result = run_nmf_instrument_model(mono_analysis, hop_length, n_fft, magnitude=magnitude)
@@ -193,7 +201,7 @@ def analyze_audio(
             "centroid": compress_series(normalize_curve(centroid).tolist(), 4),
         },
         "waveform": waveform,
-        "tempo": {"bpm": round(tempo, 1), "confidence": estimate_tempo_confidence(onset_env)},
+        "tempo": {"bpm": round(tempo, 1), "confidence": tempo_confidence},
         "key": key,
         "mix": mix,
         "stereoImage": stereo_image,
@@ -223,7 +231,94 @@ def analyze_audio_optimized(
     demucs_cache_key: str | None = None,
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
-    """CUDA 분리와 CPU 특성 분석을 겹쳐 전체 대기 시간을 줄인다."""
+    """CUDA 분리와 CPU 특성 분석을 겹쳐 전체 대기 시간을 줄인 뒤 오프라인 공간 장면을 렌더링한다."""
+    start_render_warm_up(input_path)
+    result = _analyze_audio_parallel(
+        input_path,
+        job_id=job_id,
+        output_dir=output_dir,
+        request_demucs=request_demucs,
+        demucs_model=demucs_model,
+        cache_key=cache_key,
+        demucs_cache_key=demucs_cache_key,
+        cancel_event=cancel_event,
+    )
+    result["spatialRender"] = attach_spatial_render(
+        input_path,
+        output_dir,
+        result,
+        cache_key=demucs_cache_key or cache_key or job_id,
+        cancel_event=cancel_event,
+    )
+    return result
+
+
+def start_render_warm_up(input_path: Path) -> None:
+    """Build the render kernels and CUDA context while features and Demucs run."""
+    if not offline_render_enabled():
+        return
+    try:
+        import soundfile as sf
+
+        sample_rate = int(sf.info(str(input_path)).samplerate)
+    except Exception:  # noqa: BLE001 - formats soundfile cannot read are warmed at render time
+        return
+
+    def warm() -> None:
+        try:
+            prepare_render_resources(sample_rate)
+        except Exception:  # noqa: BLE001 - warm-up is only an optimisation
+            LOGGER.debug("Spatial render warm-up skipped", exc_info=True)
+
+    threading.Thread(target=warm, name="spatial-render-warm-up", daemon=True).start()
+
+
+def attach_spatial_render(
+    input_path: Path,
+    output_dir: Path,
+    result: dict[str, Any],
+    *,
+    cache_key: str,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
+    """Render the conductor-podium binaural scene once the stems exist.
+
+    A failed render never fails the analysis: the browser then falls back to its
+    real-time renderer.
+    """
+    if not offline_render_enabled():
+        return {"status": "disabled", "version": SPATIAL_RENDER_VERSION}
+    separator = result.get("models", {}).get("deepSeparator", {})
+    stems = separator.get("stems", []) if separator.get("status") == "completed" else []
+    started = time.perf_counter()
+    try:
+        payload = render_spatial_scene_for_analysis(
+            input_path,
+            output_dir,
+            cache_key=cache_key,
+            stem_relative_paths=[str(path) for path in stems],
+            cancel_event=cancel_event,
+        )
+    except AnalysisCancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - the real-time renderer is the fallback
+        LOGGER.exception("Offline spatial render failed for %s", input_path.name)
+        return {"status": "failed", "version": SPATIAL_RENDER_VERSION, "reason": type(exc).__name__}
+    result.setdefault("analysisTiming", {})["spatialRenderSeconds"] = round(time.perf_counter() - started, 3)
+    return payload
+
+
+def _analyze_audio_parallel(
+    input_path: Path,
+    *,
+    job_id: str,
+    output_dir: Path,
+    request_demucs: bool,
+    demucs_model: str,
+    cache_key: str | None,
+    demucs_cache_key: str | None,
+    cancel_event: threading.Event | None,
+) -> dict[str, Any]:
     started = time.perf_counter()
     options = dict(job_id=job_id, output_dir=output_dir, demucs_model=demucs_model,
                    cache_key=cache_key, demucs_cache_key=demucs_cache_key, cancel_event=cancel_event)
@@ -870,7 +965,6 @@ def build_mix_spectral_balance(power: np.ndarray | None, freqs: np.ndarray | Non
             "body": 0.0,
             "lowToBody": 0.0,
             "bodyToHigh": 0.0,
-            "midToPresence": 0.0,
             "fullRange": 0.0,
         }
     amplitude = np.sqrt(np.maximum(power, 0))
@@ -913,7 +1007,6 @@ def build_mix_spectral_balance(power: np.ndarray | None, freqs: np.ndarray | Non
         "body": round(body, 5),
         "lowToBody": round(low_to_body, 5),
         "bodyToHigh": round(body_to_high, 5),
-        "midToPresence": round(body_to_high, 5),
         "fullRange": round(float(np.sum(spectrum[full_mask]) / full_range), 5),
     }
 
@@ -998,10 +1091,10 @@ def make_waveform_preview(samples: np.ndarray, points: int) -> list[float]:
     samples = np.asarray(samples, dtype=np.float32)
     if samples.size == 0:
         return []
-    frame = max(1, samples.size // points)
-    usable = samples[: frame * points]
-    if usable.size < frame:
-        return [0.0]
-    view = usable.reshape(points, frame)
+    # Inputs shorter than the preview width get one point per sample instead of a
+    # reshape that cannot fit (previously a 500 error for files under `points` samples).
+    points = min(points, samples.size)
+    frame = samples.size // points
+    view = samples[: frame * points].reshape(points, frame)
     peaks = np.max(np.abs(view), axis=1)
     return compress_series(normalize_curve(peaks).tolist(), 4)
