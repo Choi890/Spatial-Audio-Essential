@@ -33,8 +33,11 @@ from backend.audio_io import AudioChannelLayoutError, measure_master_output
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 DATA_DIR = BASE_DIR / "data"
-UPLOAD_DIR = DATA_DIR / "uploads"
-OUTPUT_DIR = DATA_DIR / "outputs"
+# Uploads, outputs and caches can live elsewhere (the Playwright server uses this) so a
+# test run neither reads the user's stem cache nor prunes their outputs at startup.
+WORKSPACE_DIR = Path(os.environ.get("SPATIAL_WORKSPACE_DIR") or DATA_DIR).resolve()
+UPLOAD_DIR = WORKSPACE_DIR / "uploads"
+OUTPUT_DIR = WORKSPACE_DIR / "outputs"
 BRIR_DIR = DATA_DIR / "brir"
 HRTF_DIR = DATA_DIR / "hrtf"
 ASSET_MANIFEST_PATH = DATA_DIR / "assets-manifest.json"
@@ -73,6 +76,8 @@ ALLOWED_AUDIO_EXTENSIONS = {
 }
 REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{8,64}$")
 LOCAL_ORIGIN_PATTERN = r"https?://(?:127\.0\.0\.1|localhost)(?::\d{1,5})?$"
+LOCAL_ORIGIN_RE = re.compile(LOCAL_ORIGIN_PATTERN)
+SAFE_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 SECURITY_HEADERS = {
     "Content-Security-Policy": (
         "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; "
@@ -129,6 +134,7 @@ app = FastAPI(
 )
 app.add_middleware(
     CORSMiddleware,
+    # "null" is the origin of the file:// mode in static/js/utils.js (API_ORIGIN).
     allow_origins=["null"],
     allow_origin_regex=LOCAL_ORIGIN_PATTERN,
     allow_methods=["GET", "POST", "OPTIONS"],
@@ -148,7 +154,11 @@ async def add_operational_headers(request: Request, call_next):
     started_at = time.perf_counter()
     request_id = normalize_request_id(request.headers.get("X-Request-ID"))
     request.state.request_id = request_id
-    response = await call_next(request)
+    if is_cross_site_write(request):
+        LOGGER.warning("Rejected cross-site %s %s request_id=%s", request.method, request.url.path, request_id)
+        response = JSONResponse({"detail": "Cross-site requests are not allowed."}, status_code=403)
+    else:
+        response = await call_next(request)
     elapsed_ms = (time.perf_counter() - started_at) * 1000
 
     response.headers["X-Request-ID"] = request_id
@@ -176,6 +186,22 @@ app.mount("/js", StaticFiles(directory=STATIC_JS_DIR), name="js")
 app.mount("/outputs", StaticFiles(directory=OUTPUT_DIR), name="outputs")
 app.mount("/brir", StaticFiles(directory=BRIR_DIR), name="brir")
 app.mount("/hrtf", StaticFiles(directory=HRTF_DIR), name="hrtf")
+
+
+def is_cross_site_write(request: Request) -> bool:
+    """Reject state-changing requests that a foreign web page sent to this local server.
+
+    CORS only hides responses; a "simple" cross-site POST (for example text/plain) still
+    reaches the handler and could start GPU analysis. Browsers always send Origin on
+    POST. "null" stays allowed for the file:// mode (static/js/utils.js API_ORIGIN).
+    Requests without Origin, such as local scripts, do not come from a web page.
+    """
+    if request.method in SAFE_HTTP_METHODS:
+        return False
+    origin = request.headers.get("origin")
+    if origin is None or origin == "null":
+        return False
+    return LOCAL_ORIGIN_RE.fullmatch(origin) is None
 
 
 @app.get("/")
@@ -282,11 +308,11 @@ async def analyze(
     request: Request,
     filename: str = "audio",
     demucs: bool = True,
-    demucs_model: str = DEMUCS_MODEL,
 ) -> JSONResponse:
     global _active_analyses, _queued_analyses
 
     request_id = request.state.request_id
+    # The model is fixed by the server (SPATIAL_SEPARATOR_MODEL); clients cannot choose it.
     demucs_model = DEMUCS_MODEL
     safe_name = sanitize_filename(filename)
     validate_audio_filename(safe_name)

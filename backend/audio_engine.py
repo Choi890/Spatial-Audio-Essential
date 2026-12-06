@@ -17,8 +17,7 @@ from backend.features import (
     clamp_curve,
     clamp_value,
     compress_series,
-    estimate_tempo,
-    estimate_tempo_confidence,
+    estimate_tempo_with_confidence,
     mel_filterbank,
     normalize_curve,
     resample_linear,
@@ -33,7 +32,7 @@ from backend.audio_io import db, estimate_true_peak_8x, integrated_loudness_bs17
 from backend.separation import detect_demucs_device, inspect_demucs, raise_if_cancelled
 
 MAX_BODY_BYTES = 420 * 1024 * 1024
-ANALYSIS_PROFILE_VERSION = "fullband-neutral-v7-batched"
+ANALYSIS_PROFILE_VERSION = "fullband-neutral-v8-fine-tempo"
 
 
 @dataclass(frozen=True)
@@ -120,7 +119,8 @@ def analyze_audio(
     chroma = chromagram_from_magnitude(power, freqs)
     raise_if_cancelled(cancel_event)
 
-    tempo = estimate_tempo(onset_env, ANALYSIS_SR, hop_length)
+    # Tempo uses its own fine onset hop; the timeline hop grows to 8192 on long tracks.
+    tempo, tempo_confidence = estimate_tempo_with_confidence(mono_analysis, ANALYSIS_SR)
 
     feature_started = time.perf_counter()
     nmf_result = run_nmf_instrument_model(mono_analysis, hop_length, n_fft, magnitude=magnitude)
@@ -193,7 +193,7 @@ def analyze_audio(
             "centroid": compress_series(normalize_curve(centroid).tolist(), 4),
         },
         "waveform": waveform,
-        "tempo": {"bpm": round(tempo, 1), "confidence": estimate_tempo_confidence(onset_env)},
+        "tempo": {"bpm": round(tempo, 1), "confidence": tempo_confidence},
         "key": key,
         "mix": mix,
         "stereoImage": stereo_image,
@@ -870,7 +870,6 @@ def build_mix_spectral_balance(power: np.ndarray | None, freqs: np.ndarray | Non
             "body": 0.0,
             "lowToBody": 0.0,
             "bodyToHigh": 0.0,
-            "midToPresence": 0.0,
             "fullRange": 0.0,
         }
     amplitude = np.sqrt(np.maximum(power, 0))
@@ -913,7 +912,6 @@ def build_mix_spectral_balance(power: np.ndarray | None, freqs: np.ndarray | Non
         "body": round(body, 5),
         "lowToBody": round(low_to_body, 5),
         "bodyToHigh": round(body_to_high, 5),
-        "midToPresence": round(body_to_high, 5),
         "fullRange": round(float(np.sum(spectrum[full_mask]) / full_range), 5),
     }
 
@@ -998,10 +996,10 @@ def make_waveform_preview(samples: np.ndarray, points: int) -> list[float]:
     samples = np.asarray(samples, dtype=np.float32)
     if samples.size == 0:
         return []
-    frame = max(1, samples.size // points)
-    usable = samples[: frame * points]
-    if usable.size < frame:
-        return [0.0]
-    view = usable.reshape(points, frame)
+    # Inputs shorter than the preview width get one point per sample instead of a
+    # reshape that cannot fit (previously a 500 error for files under `points` samples).
+    points = min(points, samples.size)
+    frame = samples.size // points
+    view = samples[: frame * points].reshape(points, frame)
     peaks = np.max(np.abs(view), axis=1)
     return compress_series(normalize_curve(peaks).tolist(), 4)

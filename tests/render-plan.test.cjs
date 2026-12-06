@@ -173,3 +173,23 @@ test("mono reference uses both channels of stereo stems for mixture scaling", ()
   const expected = 0.5 * (0.55 + 0.35) / (0.55 ** 2 + 0.35 ** 2);
   assert.ok(Math.abs(result.stemScale - expected) < 1e-5, JSON.stringify(result));
 });
+
+test("vocal presence comes from Demucs stem levels, not the instrument activity ids", () => {
+  const { getReverbScale: tune, getVocalStemPresence: presence } = window.SpatialAudioRenderer;
+  const withStems = (vocalRmsDb, status = "completed") => ({
+    activeIds: ["violins1", "piano"],
+    mix: {crestDb: 12},
+    sections: [{density: 0.5}],
+    models: {deepSeparator: {status, stemQuality: {
+      vocals: {rmsDb: vocalRmsDb}, drums: {rmsDb: -14}, bass: {rmsDb: -16}, other: {rmsDb: -20},
+    }}},
+  });
+  assert.equal(presence(withStems(-15)), 1);
+  assert.equal(presence(withStems(-40)), 0);
+  assert.ok(Math.abs(presence(withStems(-26)) - 0.5) < 1e-9);
+  assert.equal(presence(withStems(-15, "failed")), 0);
+  assert.equal(presence({}), 0);
+  assert.ok(Math.abs(tune(withStems(-40)) - tune(withStems(-15)) - 0.05) < 1e-9);
+  // Hand-made analyses that list "vocals" keep their previous meaning.
+  assert.equal(tune({...withStems(-40), activeIds: ["vocals"]}), tune(withStems(-15)));
+});

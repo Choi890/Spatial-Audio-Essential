@@ -1770,7 +1770,8 @@ test("level-matches Original without spatial processing while stem displays stay
   const filePath = testInfo.outputPath("original-stem-tone.wav");
   fs.writeFileSync(filePath, createToneWav());
   await page.locator("#audio-file").setInputFiles(filePath);
-  await expect(page.locator("#export-button")).toBeEnabled();
+  // Stem decoding plus offline calibration can exceed the 5 s default on a loaded machine.
+  await expect(page.locator("#export-button")).toBeEnabled({ timeout: 15_000 });
 
   await page.getByRole("button", { name: "Original" }).click();
 

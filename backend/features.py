@@ -88,14 +88,13 @@ def stft_magnitude(samples: np.ndarray, n_fft: int, hop_length: int) -> np.ndarr
     return AnalysisFrames(samples, n_fft, hop_length).magnitude()
 
 
-def frame_rms(samples: np.ndarray, n_fft: int, hop_length: int, frame_count: int) -> np.ndarray:
-    return AnalysisFrames(samples, n_fft, hop_length).rms(frame_count)
-
-
 def spectral_flux(magnitude: np.ndarray) -> np.ndarray:
     log_mag = np.log1p(magnitude)
-    diff = np.diff(log_mag, axis=1, prepend=log_mag[:, :1])
-    flux = np.mean(np.maximum(diff, 0), axis=0)
+    diff = np.empty_like(log_mag)
+    diff[:, :1] = 0
+    np.subtract(log_mag[:, 1:], log_mag[:, :-1], out=diff[:, 1:])
+    np.maximum(diff, 0, out=diff)
+    flux = np.mean(diff, axis=0)
     return normalize_curve(flux)
 
 
@@ -105,10 +104,14 @@ def spectral_centroid(magnitude: np.ndarray, freqs: np.ndarray) -> np.ndarray:
 
 
 def spectral_rolloff(power: np.ndarray, freqs: np.ndarray, roll_percent: float) -> np.ndarray:
-    cumulative = np.cumsum(power, axis=0)
-    threshold = cumulative[-1, :] * roll_percent
-    indices = np.argmax(cumulative >= threshold[None, :], axis=0)
-    return freqs[np.clip(indices, 0, len(freqs) - 1)].astype(np.float32)
+    output = np.empty(power.shape[1], dtype=np.float32)
+    for start in range(0, power.shape[1], 256):
+        stop = min(start + 256, power.shape[1])
+        cumulative = np.cumsum(power[:, start:stop], axis=0)
+        threshold = cumulative[-1, :] * roll_percent
+        indices = np.argmax(cumulative >= threshold[None, :], axis=0)
+        output[start:stop] = freqs[np.clip(indices, 0, len(freqs) - 1)]
+    return output
 
 
 def spectral_flatness(magnitude: np.ndarray) -> np.ndarray:
@@ -116,10 +119,6 @@ def spectral_flatness(magnitude: np.ndarray) -> np.ndarray:
     geometric = np.exp(np.mean(np.log(safe), axis=0))
     arithmetic = np.mean(safe, axis=0) + 1e-9
     return np.clip(geometric / arithmetic, 0, 1).astype(np.float32)
-
-
-def zero_crossing_rate(samples: np.ndarray, n_fft: int, hop_length: int, frame_count: int) -> np.ndarray:
-    return AnalysisFrames(samples, n_fft, hop_length).zero_crossings(frame_count)
 
 
 def chromagram_from_magnitude(power: np.ndarray, freqs: np.ndarray) -> np.ndarray:
@@ -139,20 +138,87 @@ def chromagram_from_magnitude(power: np.ndarray, freqs: np.ndarray) -> np.ndarra
     return np.clip(chroma / denom, 0, 1)
 
 
-def estimate_tempo(onset_env: np.ndarray, sample_rate: int, hop_length: int) -> float:
-    onset = normalize_curve(onset_env)
-    if onset.size < 8 or np.max(onset) <= 0:
-        return 0.0
-    onset = onset - np.mean(onset)
-    min_bpm, max_bpm = 50, 190
-    min_lag = max(1, int(round((60 * sample_rate) / (max_bpm * hop_length))))
-    max_lag = min(len(onset) - 1, int(round((60 * sample_rate) / (min_bpm * hop_length))))
-    if max_lag <= min_lag:
-        return 0.0
-    # Only compute lags corresponding to the supported BPM range.
-    corr = [np.dot(onset[:-lag], onset[lag:]) for lag in range(min_lag, max_lag + 1)]
-    lag = int(np.argmax(corr) + min_lag)
-    return round(float(60 * sample_rate / (lag * hop_length)), 1)
+TEMPO_N_FFT = 1024
+TEMPO_HOP = 512
+TEMPO_MIN_BPM = 50.0
+TEMPO_MAX_BPM = 190.0
+TEMPO_PRIOR_CENTER_BPM = 120.0
+
+
+def tempo_onset_envelope(samples: np.ndarray, n_fft: int = TEMPO_N_FFT, hop_length: int = TEMPO_HOP) -> np.ndarray:
+    """Log-spectral flux at a fine, fixed hop, independent of the display timeline resolution."""
+    frames = AnalysisFrames(samples, n_fft, hop_length)
+    window = _analysis_window(n_fft)
+    flux = np.zeros(len(frames.frames), dtype=np.float32)
+    previous: np.ndarray | None = None
+    # Bounded blocks keep memory flat for long tracks; the previous frame carries across blocks.
+    for start, block in frames.blocks():
+        logged = np.log1p(100.0 * np.abs(np.fft.rfft(block * window[None, :], axis=1))).astype(np.float32)
+        reference = np.vstack([logged[:1] if previous is None else previous, logged[:-1]])
+        flux[start:start + len(block)] = np.mean(np.maximum(logged - reference, 0), axis=1)
+        previous = logged[-1:]
+    return flux
+
+
+def estimate_tempo_with_confidence(
+    samples: np.ndarray,
+    sample_rate: int,
+    *,
+    hop_length: int = TEMPO_HOP,
+) -> tuple[float, float]:
+    """Estimate (bpm, confidence) from beat-period autocorrelation of a fine onset envelope.
+
+    Confidence is the normalized autocorrelation at the chosen beat period, so periodic
+    music scores high and aperiodic material such as noise scores near zero.
+    """
+    onset = tempo_onset_envelope(np.asarray(samples, dtype=np.float32), hop_length=hop_length)
+    if onset.size < 16 or not np.any(onset > 0):
+        return 0.0, 0.0
+    # Remove the slowly varying loudness trend so autocorrelation reflects periodicity only.
+    trend_width = max(3, int(round(0.5 * sample_rate / hop_length)) | 1)
+    trend = np.convolve(onset, np.ones(trend_width, dtype=np.float32) / trend_width, mode="same")
+    novelty = np.maximum(onset - trend, 0).astype(np.float64)
+    # Widen each onset slightly so a beat period between two integer lags is not split
+    # across them; otherwise the doubled (half-tempo) lag, often near an integer, wins.
+    smoothing = np.exp(-0.5 * (np.arange(-3, 4) / 1.25) ** 2)
+    novelty = np.convolve(novelty, smoothing / smoothing.sum(), mode="same")
+    novelty -= np.mean(novelty)
+    count = len(novelty)
+    size = 1 << int(math.ceil(math.log2(2 * count)))
+    spectrum = np.fft.rfft(novelty, size)
+    autocorr = np.fft.irfft(spectrum * np.conj(spectrum), size)[:count]
+    if autocorr[0] <= 1e-12:
+        return 0.0, 0.0
+    # Unbiased normalization: each lag is averaged over the frames that overlap at that lag.
+    overlap = np.arange(count, 0, -1, dtype=np.float64)
+    autocorr = (autocorr / overlap) / (autocorr[0] / count)
+
+    frames_per_minute = 60.0 * sample_rate / hop_length
+    min_lag = max(1, int(math.floor(frames_per_minute / TEMPO_MAX_BPM)))
+    max_lag = int(math.ceil(frames_per_minute / TEMPO_MIN_BPM))
+    if max_lag * 2 >= count or max_lag <= min_lag + 1:
+        return 0.0, 0.0
+    lags = np.arange(min_lag, max_lag + 1)
+    # Harmonic support: the true beat period also repeats at two and three periods,
+    # which separates it from half-tempo and off-beat peaks.
+    harmonic = autocorr[lags] + 0.5 * autocorr[np.minimum(2 * lags, count - 1)]
+    harmonic += 0.25 * autocorr[np.minimum(3 * lags, count - 1)]
+    bpms = frames_per_minute / lags
+    prior = np.exp(-0.5 * np.log2(bpms / TEMPO_PRIOR_CENTER_BPM) ** 2)
+    scores = np.maximum(harmonic, 0) * prior
+    best = int(np.argmax(scores))
+    if scores[best] <= 0:
+        return 0.0, 0.0
+    # Sub-frame lag refinement with a parabola through the neighbouring scores.
+    lag = float(lags[best])
+    if 0 < best < len(scores) - 1:
+        left, centre, right = scores[best - 1], scores[best], scores[best + 1]
+        curvature = left - 2 * centre + right
+        if curvature < 0:
+            lag += float(np.clip(0.5 * (left - right) / curvature, -0.5, 0.5))
+    bpm = float(np.clip(frames_per_minute / lag, TEMPO_MIN_BPM, TEMPO_MAX_BPM))
+    confidence = clamp01(float(autocorr[lags[best]]) * 1.6)
+    return round(bpm, 1), round(confidence, 3)
 
 
 @lru_cache(maxsize=16)
@@ -225,13 +291,6 @@ def clamp_curve(curve: np.ndarray) -> np.ndarray:
 
 def compress_series(values: list[float], digits: int = 4) -> list[float]:
     return [round(float(value), digits) for value in values]
-
-
-def estimate_tempo_confidence(onset_env: np.ndarray) -> float:
-    onset = normalize_curve(onset_env)
-    if onset.size < 4:
-        return 0.0
-    return round(clamp01(float(np.std(onset) * 1.6 + np.mean(onset > 0.52) * 0.45)), 3)
 
 
 def clamp01(value: float) -> float:

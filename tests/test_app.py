@@ -224,5 +224,48 @@ class AppBoundaryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertLessEqual(value, upper, f"{profile['id']} {metric}")
 
 
+    async def _asgi_request(self, method: str, path: str, headers: dict[str, str]) -> tuple[int, dict]:
+        """Drive the real middleware stack without an HTTP client dependency."""
+        scope = {
+            "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+            "method": method, "scheme": "http", "path": path, "raw_path": path.encode(),
+            "query_string": b"filename=song.wav", "root_path": "",
+            "headers": [(b"host", b"127.0.0.1:8768"), *((k.lower().encode(), v.encode()) for k, v in headers.items())],
+            "client": ("127.0.0.1", 50000), "server": ("127.0.0.1", 8768),
+        }
+        messages = [{"type": "http.request", "body": b"", "more_body": False}]
+        sent: list[dict] = []
+
+        async def receive():
+            return messages.pop(0) if messages else {"type": "http.disconnect"}
+
+        async def send(message):
+            sent.append(message)
+
+        await spatial_app.app(scope, receive, send)
+        start = next(message for message in sent if message["type"] == "http.response.start")
+        body = b"".join(message.get("body", b"") for message in sent if message["type"] == "http.response.body")
+        return start["status"], json.loads(body or b"{}")
+
+    async def test_cross_site_posts_are_rejected_before_any_work(self) -> None:
+        with patch.object(spatial_app, "stream_request_to_file") as stream:
+            for origin in ("https://evil.example", "http://127.0.0.1.evil.example", "http://localhost:8768.evil"):
+                with self.subTest(origin=origin):
+                    status, payload = await self._asgi_request(
+                        "POST", "/api/analyze", {"origin": origin, "content-type": "text/plain"},
+                    )
+                    self.assertEqual(status, 403)
+                    self.assertIn("Cross-site", payload["detail"])
+            stream.assert_not_called()
+
+    async def test_local_and_file_origins_reach_the_handler(self) -> None:
+        for origin in ("http://127.0.0.1:8768", "http://localhost:8769", "null", None):
+            with self.subTest(origin=origin):
+                headers = {} if origin is None else {"origin": origin}
+                status, _ = await self._asgi_request("POST", "/api/analyze", headers)
+                self.assertEqual(status, 400, "an empty body reaches the handler and is rejected there")
+        status, _ = await self._asgi_request("GET", "/api/health", {"origin": "https://evil.example"})
+        self.assertEqual(status, 200, "reads stay allowed; CORS keeps foreign pages from seeing them")
+
 if __name__ == "__main__":
     unittest.main()

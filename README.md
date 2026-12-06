@@ -26,7 +26,7 @@ NVIDIA GPU가 없으면 `requirements-ml-cpu.txt`, 기본 분석 패키지만 �
 ## 분석과 재생
 
 - Mono·stereo, 최대 420MB. AAC, FLAC, M4A, MP3, OGG, OPUS, WAV, WEBM을 지원하며 일부 형식에는 FFmpeg가 필요합니다. 3채널 이상은 임의 다운믹스 없이 거부합니다.
-- `htdemucs_ft`의 4스템을 기본으로 사용하고, `htdemucs_6s`의 기타·피아노 후보는 품질 기준을 통과할 때만 추가합니다. 분리되지 않은 성분은 residual로 보존합니다.
+- `htdemucs_ft`의 4스템을 기본으로 사용하고, `htdemucs_6s`의 기타·피아노 후보는 품질 기준을 통과할 때만 추가합니다. 분리되지 않은 성분은 residual로 보존합니다. Stem은 32-bit float WAV로 저장해 0 dBFS를 넘는 피크도 stem별 개별 감쇠 없이 공통 이득을 유지합니다(CPU 경로는 upstream Demucs 제약으로 피크가 약 0.99를 넘는 stem만 개별 감쇠).
 - CPU 특성 분석과 CUDA 분리를 병렬 실행합니다. FP32, shifts=2, overlap=0.36, segment=7초를 유지하며 GPU 배치는 메모리가 부족하면 축소합니다. CPU는 기존 Demucs 실행 경로를 사용합니다.
 - 파일 내용과 모델·분석 설정으로 캐시를 구별합니다. 새 분석·초기화·연결 종료 시 진행 중인 작업을 취소합니다.
 - 악기 카드는 곡 전체의 추정 위치에 겹치지 않게 배치하며 재생 중 위치를 고정합니다. Stem 반응바와 스펙트럼은 재생 신호에 반응합니다.
@@ -61,11 +61,13 @@ WAV 내보내기는 오프라인 렌더링 후 BS.1770-5 gated loudness와 8× t
 |---|---|---|
 | `SPATIAL_SEPARATOR_MODEL` | `htdemucs_ft` | 4스템 모델. `htdemucs`도 지원하며 잘못된 값은 기본 모델 사용 |
 | `SPATIAL_DEMUCS_SHIFTS` | `2` | 분리 안정화 횟수 |
+| `SPATIAL_DEMUCS_AUX_SHIFTS` | `SPATIAL_DEMUCS_SHIFTS` | 기타·피아노 후보용 6-stem 분리 안정화 횟수. `1`이면 RTX 4070 Laptop 기준 음악 1분당 약 2.5초 단축 |
 | `SPATIAL_DEMUCS_OVERLAP` | `0.36` | 분리 구간 겹침 |
 | `SPATIAL_DEMUCS_SEGMENT` | `7` | 분리 구간 길이, 초 |
 | `SPATIAL_DEMUCS_JOBS` | `1` | Demucs 작업 수 |
 | `SPATIAL_DEMUCS_GPU_BATCH_SIZE` | `4` | CUDA 배치 크기, 1–8 |
 | `SPATIAL_ANALYSIS_CONCURRENCY` | `1` | 서버 분석 동시성, 1–2 |
+| `SPATIAL_WORKSPACE_DIR` | `data` | 업로드·출력·캐시 위치. Playwright 서버는 `output/playwright/workspace`를 사용해 실제 캐시를 건드리지 않음 |
 
 예: PowerShell에서 `$env:SPATIAL_DEMUCS_GPU_BATCH_SIZE = "2"`로 설정한 뒤 실행합니다. 분리 설정을 바꾸면 해당 설정의 캐시를 새로 생성합니다.
 

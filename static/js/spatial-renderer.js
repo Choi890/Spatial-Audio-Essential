@@ -320,7 +320,9 @@
   });
   const FULL_SPATIAL_MIXTURE_SCALE_MIN = 0.72;
   const FULL_SPATIAL_MIXTURE_SCALE_MAX = 1.18;
-  const FULL_SPATIAL_RESIDUAL_SAMPLE_LIMIT = 32768;
+  // Eight windows spread over the song. 32768 samples (about 0.34 s per stereo channel)
+  // decided the stem scale and the stem-path reliability from too little music.
+  const FULL_SPATIAL_RESIDUAL_SAMPLE_LIMIT = 262144;
   const AUDIO_QUALITY_PROFILES = Object.freeze({
     full: {
       id: "full",
@@ -1232,7 +1234,7 @@
             },
           ];
         });
-      // 품질 단계가 탭 수를 줄여도 좌우 방향쌍 중 한쪽만 잘리지 않게 쌍을 먼저 배치한다.
+      // ?덉쭏 ?④퀎媛 ???섎? 以꾩뿬??醫뚯슦 諛⑺뼢??以??쒖そ留??섎━吏 ?딄쾶 ?띿쓣 癒쇱? 諛곗튂?쒕떎.
       return groups
         .filter((group) => group.length === 2)
         .flat()
@@ -1555,7 +1557,7 @@
       const baseScale = SPATIAL_STEM_ROOM_SCENE_SCALE[stem?.id] || 1;
       if (baseScale >= 1) return 1;
       const confidence = clamp(getStemObjectQualityGain(stem), 0.42, 1);
-      // 분리 신뢰도가 낮으면 누설 성분을 과도하게 빼지 않고 전체 장면으로 자연스럽게 되돌린다.
+      // 遺꾨━ ?좊ː?꾧? ??쑝硫??꾩꽕 ?깅텇??怨쇰룄?섍쾶 鍮쇱? ?딄퀬 ?꾩껜 ?λ㈃?쇰줈 ?먯뿰?ㅻ읇寃??섎룎由곕떎.
       return clamp(baseScale + (1 - confidence) * 0.16, baseScale, 1);
     }
 
@@ -1565,7 +1567,7 @@
       const instrumentSend = createGainNode(context, levels.instruments);
       const residualSend = createGainNode(context, levels.residual);
 
-      // 기존 sceneSum과 같은 기준 레벨을 유지해 공간 분리 전후의 음량 차이를 방지한다.
+      // 湲곗〈 sceneSum怨?媛숈? 湲곗? ?덈꺼???좎???怨듦컙 遺꾨━ ?꾪썑???뚮웾 李⑥씠瑜?諛⑹??쒕떎.
 
       sources.vocals.connect(vocalSend).connect(output);
       sources.instruments.connect(instrumentSend).connect(output);
@@ -2172,7 +2174,7 @@
         1,
         8,
       );
-      // 각도는 내적이 클수록 가깝다. 전체 정렬 없이 프로파일이 지정한 최근접 방향만 유지한다.
+      // 媛곷룄???댁쟻???댁닔濡?媛源앸떎. ?꾩껜 ?뺣젹 ?놁씠 ?꾨줈?뚯씪??吏?뺥븳 理쒓렐??諛⑺뼢留??좎??쒕떎.
       for (let index = 0; index < dataset.directionCount; index += 1) {
         const offset = index * 3;
         const dot = clamp(
@@ -2486,7 +2488,7 @@
       : clamp((analysis?.activeIds?.length || 5) / 10, 0, 1);
     const crest = Number(analysis?.mix?.crestDb);
     const dynamics = clamp(((Number.isFinite(crest) ? crest : 12) - 7) / 15, 0, 1);
-    const vocals = analysis?.activeIds?.includes("vocals") ? 1 : 0;
+    const vocals = analysis?.activeIds?.includes("vocals") ? 1 : getVocalStemPresence(analysis);
     // Stereo width is a cautious proxy for existing spaciousness, not a reverb estimate.
     const stereo = analysis?.stereoImage;
     const width = Number(stereo?.width);
@@ -2496,6 +2498,20 @@
       : 0;
     const base = clamp(0.85 + dynamics * 0.15 - density * 0.18 - vocals * 0.05, 0.67, 1);
     return Math.max(0.59, base - widthGuard);
+  }
+
+  // activeIds hold the NMF instrument ids (violins1, oboe, ...) and never "vocals", so
+  // vocal presence comes from the Demucs stem levels: 0 when the vocal stem is 18 dB or
+  // more below the loudest stem (separation bleed in instrumentals), 1 within 6 dB.
+  function getVocalStemPresence(analysis) {
+    const separator = analysis?.models?.deepSeparator;
+    const quality = separator?.status === "completed" ? separator.stemQuality : null;
+    const vocalRmsDb = Number(quality?.vocals?.rmsDb);
+    if (!quality || !Number.isFinite(vocalRmsDb)) return 0;
+    const loudestRmsDb = Math.max(
+      ...Object.values(quality).map((item) => Number(item?.rmsDb)).filter(Number.isFinite),
+    );
+    return clamp((vocalRmsDb - loudestRmsDb + 18) / 12, 0, 1);
   }
 
   function createRenderPlan(source, buffer, analysis = source.analysis, options = {}) {
@@ -2565,6 +2581,7 @@
 
   global.SpatialAudioRenderer = Object.freeze({
     getReverbScale,
+    getVocalStemPresence,
     createRenderer,
     createRenderPlan,
     config: Object.freeze({

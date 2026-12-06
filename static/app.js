@@ -1302,8 +1302,12 @@ async function loadStemBuffers(context, analysis, referenceBuffer, signal) {
   const stems = getDemucsStemItems(analysis);
   if (!stems.length) return { stems: null, alignment: null };
   const loaded = {};
-  const settled = await Promise.allSettled(
-    stems.map(async (stem) => {
+  // Two at a time: each fetched WAV (up to ~80 MB for a long track) stays alive until it
+  // is decoded, so fetching all six at once multiplied the peak memory.
+  const settled = await settleWithConcurrency(
+    stems,
+    STEM_LOAD_CONCURRENCY,
+    async (stem) => {
       if (!isSafeOutputPath(stem.path)) {
         throw new Error(`${stem.label} stem 경로가 안전하지 않습니다.`);
       }
@@ -1321,7 +1325,7 @@ async function loadStemBuffers(context, analysis, referenceBuffer, signal) {
         buffer,
         stereoPosition: await analyzeStemStereoPositionAsync(buffer, signal),
       };
-    }),
+    },
   );
   if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
   const failed = settled
@@ -1347,6 +1351,26 @@ async function loadStemBuffers(context, analysis, referenceBuffer, signal) {
     stem.alignmentOffsetSeconds = alignment.lagSamples / referenceBuffer.sampleRate;
   });
   return { stems: loaded, alignment };
+}
+
+const STEM_LOAD_CONCURRENCY = 2;
+
+// Promise.allSettled with at most `limit` tasks running; results keep the input order.
+async function settleWithConcurrency(items, limit, task) {
+  const results = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const index = next++;
+      try {
+        results[index] = { status: "fulfilled", value: await task(items[index], index) };
+      } catch (reason) {
+        results[index] = { status: "rejected", reason };
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(Math.max(1, limit), items.length) }, worker));
+  return results;
 }
 
 function analyzeStemStereoPosition(buffer) {
